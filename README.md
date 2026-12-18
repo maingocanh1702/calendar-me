@@ -9,6 +9,33 @@ A fast, approval-first, self-hosted Calendly alternative running on a **single C
 
 ---
 
+## Screenshots
+
+Mobile-first booking flow in editorial light and dark themes — rolling 2-week calendar with time slots above the fold, full-month bottom sheet, and a compact single-screen details form:
+
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/mobile-step1-pick-time.png" alt="Mobile Step 1: Rolling 2-week calendar, inline time zone chip, available time slots, and sticky Next bar" width="200" /><br />
+      <sub><strong>1. Pick Date &amp; Time</strong><br />Rolling 2-week calendar &amp; slots above the fold</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/mobile-step1-month-sheet.png" alt="Mobile Step 1: Full-month calendar bottom sheet for picking dates further ahead" width="200" /><br />
+      <sub><strong>2. Full-Month Sheet</strong><br />One-tap month view for dates further ahead</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/mobile-step2-details-light.png" alt="Mobile Step 2: Compact single-screen booking details form in light theme" width="200" /><br />
+      <sub><strong>3. Booking Details (Light)</strong><br />Single-screen form, no scroll to submit</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/mobile-step2-details-dark.png" alt="Mobile Step 2: Compact single-screen booking details form in dark theme" width="200" /><br />
+      <sub><strong>4. Booking Details (Dark)</strong><br />Automatic dark theme following system preference</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Features
 
 - **Single-Worker Architecture ($0/mo on free tiers):** Serves the static [Astro](https://astro.build) booking site, JSON `/api/*` endpoints, [Cloudflare D1](https://developers.cloudflare.com/d1/) SQLite database, and a 15-minute cron job from one Cloudflare Worker.
@@ -156,6 +183,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 ## Project Structure
 
 ```text
+├── docs/screenshots/            # Mobile booking UI screenshots used in README
 ├── migrations/                  # D1 SQLite migrations (0001–0006: bookings, dev_outbox, settings, date_overrides, invite_links)
 ├── public/                      # Static favicon.svg and Cloudflare _headers (CSP frame-ancestors)
 ├── scripts/
