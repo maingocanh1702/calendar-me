@@ -197,7 +197,7 @@ describe('/done view (I9)', () => {
     ['not JSON', 'not json'],
     ['null', 'null'],
     ['an array', '[]'],
-    ['an unknown call type', JSON.stringify({ ...summary, type: 45 })],
+    ['an unknown call type', JSON.stringify({ ...summary, type: 20 })],
     ['an unknown zone', JSON.stringify({ ...summary, tz: 'Mars/Base' })],
     ['a start that is not a time', JSON.stringify({ ...summary, start: 'soon' })],
     ['a blank name', JSON.stringify({ ...summary, name: '  ' })],
@@ -304,11 +304,11 @@ const VIEW_ROWS: Array<[label: string, given: Answer, tz: string, view: CancelVi
   ['502 without a JSON body', answer(502, null), SYDNEY, FAILED],
   ['network failure', null, SYDNEY, FAILED],
   ['200 with status "unknown"', booking({ status: 'unknown' }), SYDNEY, FAILED],
-  ['200 with type 45', booking({ type: 45 }), SYDNEY, FAILED],
+  ['200 with type 20', booking({ type: 20 }), SYDNEY, FAILED],
   ['200 with type "60" (a string)', booking({ type: '60' }), SYDNEY, FAILED],
   ['200 with start "nope"', booking({ start: 'nope' }), SYDNEY, FAILED],
   ['200 without end', booking({ end: undefined }), SYDNEY, FAILED],
-  ['200 cancelled with type 45', booking({ status: 'cancelled', type: 45 }), SYDNEY, FAILED],
+  ['200 cancelled with type 20', booking({ status: 'cancelled', type: 20 }), SYDNEY, FAILED],
   ['200 without a JSON body', answer(200, null), SYDNEY, FAILED],
 ];
 

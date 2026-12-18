@@ -1,32 +1,58 @@
-// POST /api/bookings (spec §3, §4, §5.1, §5.2; DD-04, DD-11, DD-31; L4 READINESS R5–R10). The checks run in the order
-// of the comments system (C6); every refusal stores nothing. Guest text is stored as plain text.
+// POST /api/bookings: validates input, spam guards, rate/email caps, pause switch, optional invite links
+// (including VIP auto-approve with pending fallback), and inserts atomically in D1.
 import {
   CALL_TYPES,
   expireBeforeStartMs,
+  findCallType,
   HOST,
   isCallLanguage,
   languageChoiceMessage,
+  MAX_EXTRA_GUESTS,
   PENDING_TTL_MS,
   PER_EMAIL_ACTIVE_CAP,
-  type NoticeHours,
+  type InviteCallMinutes,
+  type TimeWindow,
 } from '../../data/meet';
 import { replyMinutes } from '../../data/reply-window';
-import { atRateLimit, countActiveForEmail, insertIfFree, type BookingRow } from '../lib/db';
+import {
+  atRateLimit,
+  bookingByPublicId,
+  countActiveForEmail,
+  finishDecision,
+  insertIfFree,
+  insertIfFreeWithInvite,
+  releaseDecision,
+  type BookingRow,
+  type InviteLinkRow,
+} from '../lib/db';
 import { isDev, json, type Env } from '../lib/env';
+import { GoogleError, googleFor } from '../lib/google';
 import { receivedEmail, sendMail } from '../lib/mail';
 import { sendMail as sendDevMail } from '../lib/mail.fake';
-import { clean, countLinks, errorName, randomId, readBodyText, sameOrigin, sha256Hex, verifyTurnstile } from '../lib/security';
-import { getNoticeHours } from '../lib/settings';
+import {
+  clean,
+  countLinks,
+  errorName,
+  manageToken,
+  manageUrlsFor,
+  randomId,
+  readBodyText,
+  resolveManageSecret,
+  sameOrigin,
+  sha256Hex,
+  verifyTurnstile,
+} from '../lib/security';
+import { getHostSettings, type HostSettings } from '../lib/settings';
 import { SlotsInputError } from '../lib/slots';
 import { telegramFor } from '../lib/telegram';
 import { MINUTE_MS } from '../lib/time';
-import { hostDate, hostDayBounds, openSlots, type CallMinutes } from './slots';
+import { resolveInviteLink } from './invite';
+import { hostDate, hostDayBounds, openSlots } from './slots';
 
-const MAX_BODY_BYTES = 20_000; // spec §5.1 "body ≤ 20 KB", the comments limit
-const MIN_FILL_MS = 2000; // comments: a human needs at least 2 s to fill the form
-const PUBLIC_ID_BYTES = 16; // spec §5.2: ≥ 128 bits, url-safe (22 chars)
-const CANCEL_TOKEN_BYTES = 32; // R7 (43 chars)
-// Field limits: spec §5.1 and DD-11; TZ_MAX from R6.
+const MAX_BODY_BYTES = 20_000;
+const MIN_FILL_MS = 2000;
+const PUBLIC_ID_BYTES = 16;
+const CANCEL_TOKEN_BYTES = 32;
 const NAME_MAX = 60;
 const EMAIL_MAX = 254;
 const TOPIC_MIN = 20;
@@ -36,12 +62,10 @@ const LINK_MAX = 300;
 const TZ_MAX = 64;
 
 const START_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
-// The HTML Standard "valid e-mail address" (what <input type=email> accepts): ASCII, no space, <, >, comma, quote or line break.
 const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 const LINK_RE = /^https?:\/\/\S+$/i;
-const TZ_RE = /^[A-Za-z][A-Za-z0-9_+\-/]*$/; // IANA name shape; offsets like +07:00 are not names
+const TZ_RE = /^[A-Za-z][A-Za-z0-9_+\-/]*$/;
 
-// API copy (C10, R3): design, spec or comments wording where it exists, else the shortest neutral English.
 const MESSAGE = {
   bad_request: 'Something went wrong. Please try again.',
   origin: 'Request blocked.',
@@ -50,9 +74,17 @@ const MESSAGE = {
   captcha: 'The spam check failed. Please reload the page and try again.',
   rate: 'Too many requests. Please try again later.',
   slot_taken: 'That time was just taken.',
+  link_invalid: 'This personal link is no longer active.',
+  link_revoked: 'This personal link is no longer active.',
+  link_expired: 'This personal link is no longer active.',
+  link_used: 'This personal link has already been used.',
 } as const;
+
+const contactOf = (env: Env) => env.MAIL_FROM || HOST.contactEmail;
 const emailLimitMessage = (env: Env) =>
-  `You already have ${PER_EMAIL_ACTIVE_CAP} open requests. Cancel one, or email ${env.MAIL_FROM || HOST.contactEmail}.`;
+  `You already have ${PER_EMAIL_ACTIVE_CAP} open requests. Cancel one, or email ${contactOf(env)}.`;
+const pausedMessage = (env: Env) => `Bookings are currently paused. Please email ${contactOf(env)}.`;
+
 const FIELD_MESSAGE = {
   type: 'Choose a call type.',
   start: 'Choose a time.',
@@ -62,15 +94,27 @@ const FIELD_MESSAGE = {
   topic: `Write ${TOPIC_MIN} to ${TOPIC_MAX} characters, with at most ${TOPIC_MAX_LINKS} links.`,
   link: `Enter a link that starts with http:// or https://, up to ${LINK_MAX} characters.`,
   tz: 'Choose a valid time zone.',
+  guests: `Add up to ${MAX_EXTRA_GUESTS} valid guest email addresses.`,
 } as const;
 
 type Field = keyof typeof FIELD_MESSAGE;
-type Fields = { type: CallMinutes; start: number; name: string; email: string; language: string; topic: string; link: string | null; tz: string };
+type FieldError = { field: Field; message: string };
+type Fields = {
+  type: InviteCallMinutes;
+  start: number;
+  name: string;
+  email: string;
+  language: string;
+  topic: string;
+  link: string | null;
+  tz: string;
+  guests: string[];
+};
 
 const refuse = (status: number, error: keyof typeof MESSAGE) => json({ error, message: MESSAGE[error] }, status);
 const refuseEmailLimit = (env: Env) => json({ error: 'email_limit', message: emailLimitMessage(env) }, 409);
+const refusePaused = (env: Env) => json({ error: 'paused', message: pausedMessage(env) }, 409);
 
-// A string field after clean(); any other JSON value is not text and fails its field.
 const text = (value: unknown) => (typeof value === 'string' ? clean(value) : undefined);
 
 function isTimeZone(tz: string): boolean {
@@ -82,38 +126,86 @@ function isTimeZone(tz: string): boolean {
   }
 }
 
-/** R6: the cleaned fields, or the first failing field in the order type, start, name, email, language, topic, link, tz. */
-function readFields(input: Record<string, unknown>): Fields | Field {
-  const type = CALL_TYPES.find((t) => t.minutes === input.type)?.minutes;
-  if (!type) return 'type';
-  const iso = typeof input.start === 'string' && START_RE.test(input.start) ? input.start : '';
-  const start = Date.parse(iso);
-  // It must round-trip (`.000` added when it has no fraction): V8 rolls 2027-02-30 over to 2 March (DD-25).
-  const canonical = iso.includes('.') ? iso : iso.replace('Z', '.000Z');
-  if (!Number.isFinite(start) || new Date(start).toISOString() !== canonical) return 'start';
-  const name = text(input.name)?.replace(/\s+/g, ' ').trim() ?? '';
-  if (!name || name.length > NAME_MAX || countLinks(name) > 0) return 'name';
-  const email = text(input.email)?.trim() ?? '';
-  if (email.length > EMAIL_MAX || !EMAIL_RE.test(email)) return 'email';
-  const language = input.language;
-  if (!isCallLanguage(language)) return 'language';
-  const topic = text(input.topic)?.replace(/\n{3,}/g, '\n\n').trim() ?? '';
-  if (topic.length < TOPIC_MIN || topic.length > TOPIC_MAX || countLinks(topic) > TOPIC_MAX_LINKS) return 'topic';
-  const link = input.link == null ? '' : text(input.link)?.trim(); // absent, null or empty → NULL
-  if (link === undefined || (link && (link.length > LINK_MAX || !LINK_RE.test(link)))) return 'link';
-  const tz = text(input.tz)?.trim() ?? '';
-  if (tz.length > TZ_MAX || !TZ_RE.test(tz) || !isTimeZone(tz)) return 'tz';
-  return { type, start, name, email, language, topic, link: link || null, tz };
+function parseGuestsField(
+  raw: unknown,
+  primaryEmail: string,
+): { ok: true; guests: string[] } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, guests: [] };
+  if (!Array.isArray(raw)) return { ok: false, message: FIELD_MESSAGE.guests };
+  if (raw.length > MAX_EXTRA_GUESTS) return { ok: false, message: `Add at most ${MAX_EXTRA_GUESTS} extra guest emails.` };
+  const primaryLower = primaryEmail.toLowerCase();
+  const seen = new Set<string>();
+  const guests: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') return { ok: false, message: FIELD_MESSAGE.email };
+    const guest = clean(item).trim();
+    if (!guest || guest.length > EMAIL_MAX || !EMAIL_RE.test(guest)) {
+      return { ok: false, message: FIELD_MESSAGE.email };
+    }
+    const lower = guest.toLowerCase();
+    if (lower === primaryLower) return { ok: false, message: 'That’s already your email address.' };
+    if (seen.has(lower)) return { ok: false, message: 'Duplicate guest email address.' };
+    seen.add(lower);
+    guests.push(guest);
+  }
+  return { ok: true, guests };
 }
 
-/** R9: `start` is one of openSlots' answers for its host day (fresh Google busy, D1 rows, every slot rule). */
-async function isOffered(env: Env, request: Request, f: Fields, nowMs: number, noticeHours: NoticeHours): Promise<boolean> {
+const fieldFail = (field: Field, message: string = FIELD_MESSAGE[field]): FieldError => ({ field, message });
+
+function readFields(input: Record<string, unknown>, allowInviteTypes = false): Fields | FieldError {
+  const rawType = input.type;
+  const type =
+    typeof rawType === 'number'
+      ? allowInviteTypes
+        ? findCallType(rawType)?.minutes
+        : CALL_TYPES.find((t) => t.minutes === rawType)?.minutes
+      : undefined;
+  if (!type) return fieldFail('type');
+  const iso = typeof input.start === 'string' && START_RE.test(input.start) ? input.start : '';
+  const start = Date.parse(iso);
+  const canonical = iso.includes('.') ? iso : iso.replace('Z', '.000Z');
+  if (!Number.isFinite(start) || new Date(start).toISOString() !== canonical) return fieldFail('start');
+  const name = text(input.name)?.replace(/\s+/g, ' ').trim() ?? '';
+  if (!name || name.length > NAME_MAX || countLinks(name) > 0) return fieldFail('name');
+  const email = text(input.email)?.trim() ?? '';
+  if (email.length > EMAIL_MAX || !EMAIL_RE.test(email)) return fieldFail('email');
+  const language = input.language;
+  if (!isCallLanguage(language)) return fieldFail('language');
+  const topic = text(input.topic)?.replace(/\n{3,}/g, '\n\n').trim() ?? '';
+  if (topic.length < TOPIC_MIN || topic.length > TOPIC_MAX || countLinks(topic) > TOPIC_MAX_LINKS) return fieldFail('topic');
+  const link = input.link == null ? '' : text(input.link)?.trim();
+  if (link === undefined || (link && (link.length > LINK_MAX || !LINK_RE.test(link)))) return fieldFail('link');
+  const tz = text(input.tz)?.trim() ?? '';
+  if (tz.length > TZ_MAX || !TZ_RE.test(tz) || !isTimeZone(tz)) return fieldFail('tz');
+  const parsedGuests = parseGuestsField(input.guests, email);
+  if (!parsedGuests.ok) return fieldFail('guests', parsedGuests.message);
+  return { type, start, name, email, language, topic, link: link || null, tz, guests: parsedGuests.guests };
+}
+
+async function isOffered(
+  env: Env,
+  request: Request,
+  f: Fields,
+  nowMs: number,
+  settings: HostSettings,
+  invite?: { row: InviteLinkRow; customWindows: TimeWindow[] | null },
+): Promise<boolean> {
   const date = hostDate(f.start);
   try {
-    const slots = await openSlots(env, request, { type: f.type, from: date, to: date, nowMs, noticeHours });
+    const slots = await openSlots(env, request, {
+      type: f.type,
+      from: date,
+      to: date,
+      nowMs,
+      noticeHours: settings.noticeHours,
+      minNoticeMsOverride: invite?.row.ignore_notice === 1 ? 0 : undefined,
+      openWindows: invite?.customWindows ?? undefined,
+      dailyCap: settings.dailyCap,
+      paused: settings.paused,
+    });
     return slots.some((s) => s.start === f.start);
   } catch (error) {
-    // A well-formed start whose host date computeSlots cannot take (e.g. year 0001) is simply not offered.
     if (error instanceof SlotsInputError) return false;
     throw error;
   }
@@ -122,18 +214,28 @@ async function isOffered(env: Env, request: Request, f: Fields, nowMs: number, n
 const atEmailCap = async (env: Env, email: string, nowMs: number) =>
   (await countActiveForEmail(env.DB, email, nowMs)) >= PER_EMAIL_ACTIVE_CAP;
 
-/** R10: Telegram notice and "received" email, each with its own catch; a failure never changes the answer. */
+function inviteRefusal(error: 'not_found' | 'link_revoked' | 'link_expired' | 'link_used'): Response {
+  if (error === 'not_found') return refuse(404, 'link_invalid');
+  if (error === 'link_used') return refuse(409, 'link_used');
+  return refuse(410, error);
+}
+
 async function afterInsert(env: Env, request: Request, dev: boolean, row: BookingRow, cancelToken: string): Promise<void> {
-  // Logged: the public id and the error class only, never guest fields or the token.
   const report = (what: string) => (error: unknown) =>
     console.error(`booking ${row.public_id}: ${what} failed (${errorName(error)})`);
-  const cancelUrl = `${env.SITE_URL}/cancel?id=${row.public_id}&token=${cancelToken}`; // spec §6 page /cancel?id=&token=
+  const { cancelUrl, rescheduleUrl } = manageUrlsFor(env.SITE_URL, row.public_id, cancelToken);
   const send = dev ? sendDevMail : sendMail;
-  const mail = async () => send(env, { to: row.guest_email, ...receivedEmail(row, cancelUrl) });
+  const mail = async () => send(env, { to: row.guest_email, ...receivedEmail(row, cancelUrl, rescheduleUrl) });
   await Promise.all([
     telegramFor(env, request).notifyNew(env, row).catch(report('telegram notice')),
-    mail().catch(report('received email')), // no retry (spec §4 names retries for Telegram only)
+    mail().catch(report('received email')),
   ]);
+}
+
+async function afterVipConfirmed(env: Env, request: Request, row: BookingRow, label: string): Promise<void> {
+  await telegramFor(env, request)
+    .notifyVipConfirmed(env, row, label)
+    .catch((error: unknown) => console.error(`booking ${row.public_id}: telegram vip notice failed (${errorName(error)})`));
 }
 
 export async function handleBookings(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
@@ -149,10 +251,13 @@ export async function handleBookings(request: Request, env: Env, ctx?: Execution
   }
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return refuse(400, 'bad_request');
   const body = input as Record<string, unknown>;
-  const fields = readFields(body);
-  if (typeof fields === 'string') return json({ error: 'field', field: fields, message: FIELD_MESSAGE[fields] }, 400);
+  if (body.inviteCode !== undefined && body.inviteCode !== null && typeof body.inviteCode !== 'string') {
+    return refuse(400, 'bad_request');
+  }
+  const inviteCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim() : '';
+  const fields = readFields(body, Boolean(inviteCode));
+  if ('field' in fields) return json({ error: 'field', field: fields.field, message: fields.message }, 400);
 
-  // Bots: honeypot filled → pretend success with an id of the real shape; impossibly fast → ask to wait (comments).
   if (body.website) return json({ status: 'pending', publicId: randomId(PUBLIC_ID_BYTES) }, 201);
   if (!(Number(body.elapsed ?? 0) >= MIN_FILL_MS)) return refuse(400, 'too_fast');
 
@@ -160,47 +265,120 @@ export async function handleBookings(request: Request, env: Env, ctx?: Execution
   const token = typeof body.token === 'string' ? body.token : '';
   if (!dev && !(await verifyTurnstile(env.TURNSTILE_SECRET, token, ip))) return refuse(403, 'captcha');
 
-  // Best-effort pre-checks, as comments; the insert guards below hold under concurrency.
   const now = Date.now();
   const ipHash = await sha256Hex(`${ip ?? 'unknown'}:${env.IP_SALT ?? 'change-me-in-production'}`);
   if (await atRateLimit(env.DB, ipHash, now)) return refuse(429, 'rate');
   if (await atEmailCap(env, fields.email, now)) return refuseEmailLimit(env);
-  // One read of the owner's notice for the slot check and the expiry, so a change in between cannot split them (DD-31).
-  const noticeHours = await getNoticeHours(env.DB);
-  if (!(await isOffered(env, request, fields, now, noticeHours))) return refuse(409, 'slot_taken');
 
-  const cancelToken = randomId(CANCEL_TOKEN_BYTES); // only ever in the email link; stored as its SHA-256 (R7)
-  const row = await insertIfFree(
-    env.DB,
-    {
-      public_id: randomId(PUBLIC_ID_BYTES),
-      type: fields.type,
-      start_utc: fields.start,
-      end_utc: fields.start + fields.type * MINUTE_MS,
-      guest_name: fields.name,
-      guest_email: fields.email,
-      guest_tz: fields.tz,
-      language: fields.language,
-      topic: fields.topic,
-      link: fields.link,
-      cancel_token_hash: await sha256Hex(cancelToken),
-      ip_hash: ipHash,
-      created_at: now,
-      expires_at: Math.min(now + PENDING_TTL_MS, fields.start - expireBeforeStartMs(noticeHours)),
-    },
-    hostDayBounds(hostDate(fields.start)),
-  );
-  // A parallel request won a guard (R8): tell the rate limit, the email cap and the slot apart, in this order (R5 step 12).
+  let invite: { row: InviteLinkRow; customWindows: TimeWindow[] | null } | undefined;
+  if (inviteCode) {
+    const resolved = await resolveInviteLink(env.DB, inviteCode, now);
+    if (!resolved.ok) return inviteRefusal(resolved.error);
+    if (fields.type !== resolved.invite.type) {
+      return json({ error: 'field', field: 'type', message: FIELD_MESSAGE.type }, 400);
+    }
+    invite = { row: resolved.invite, customWindows: resolved.customWindows };
+  }
+
+  const settings = await getHostSettings(env.DB);
+  if (settings.paused) return refusePaused(env);
+  if (!(await isOffered(env, request, fields, now, settings, invite))) return refuse(409, 'slot_taken');
+
+  const publicId = randomId(PUBLIC_ID_BYTES);
+  const manageSecret = resolveManageSecret(env, request);
+  const cancelToken = manageSecret ? await manageToken(manageSecret, publicId) : randomId(CANCEL_TOKEN_BYTES);
+  const isVip = invite?.row.auto_approve === 1;
+  const expiresAt =
+    invite?.row.ignore_notice === 1
+      ? Math.max(now + MINUTE_MS, Math.min(now + PENDING_TTL_MS, fields.start))
+      : Math.min(now + PENDING_TTL_MS, fields.start - expireBeforeStartMs(settings.noticeHours));
+
+  const newBooking = {
+    public_id: publicId,
+    type: fields.type,
+    start_utc: fields.start,
+    end_utc: fields.start + fields.type * MINUTE_MS,
+    guest_name: fields.name,
+    guest_email: fields.email,
+    guest_tz: fields.tz,
+    language: fields.language,
+    topic: fields.topic,
+    link: fields.link,
+    extra_guests_json: fields.guests.length ? JSON.stringify(fields.guests) : null,
+    cancel_token_hash: await sha256Hex(cancelToken),
+    ip_hash: ipHash,
+    created_at: now,
+    expires_at: expiresAt,
+    decided_at: isVip ? now : null,
+  };
+  const dayBounds = hostDayBounds(hostDate(fields.start));
+  const row = invite
+    ? await insertIfFreeWithInvite(env.DB, newBooking, dayBounds, settings.dailyCap, invite.row.code, now)
+    : await insertIfFree(env.DB, newBooking, dayBounds, settings.dailyCap);
+
   if (!row) {
+    if (invite) {
+      const recheck = await resolveInviteLink(env.DB, invite.row.code, now);
+      if (!recheck.ok) return inviteRefusal(recheck.error);
+    }
     if (await atRateLimit(env.DB, ipHash, now)) return refuse(429, 'rate');
     if (await atEmailCap(env, fields.email, now)) return refuseEmailLimit(env);
     return refuse(409, 'slot_taken');
   }
 
-  const effects = afterInsert(env, request, dev, row, cancelToken);
-  // The runtime always passes ctx; without one (a direct call) the side effects finish before the answer.
+  // VIP links auto-approve immediately by creating the Google Calendar event; on GoogleError, fall back to pending.
+  if (isVip && invite) {
+    const google = googleFor(env, request);
+    const manageUrls = manageUrlsFor(env.SITE_URL, row.public_id, cancelToken);
+    let event: { eventId: string; meetUrl: string | null } | null = null;
+    try {
+      event = await google.createEvent(env, row, manageUrls);
+    } catch (error) {
+      await releaseDecision(env.DB, row).catch(() => {});
+      if (!(error instanceof GoogleError)) throw error;
+      console.error(`booking ${row.public_id}: vip createEvent failed (${errorName(error)})`);
+    }
+
+    if (event) {
+      const takeBack = () =>
+        google
+          .deleteEvent(env, event.eventId)
+          .catch((err) => console.error(`booking ${row.public_id}: vip event delete failed (${errorName(err)})`));
+      const confirmed = await finishDecision(
+        env.DB,
+        row,
+        { status: 'confirmed', gcal_event_id: event.eventId, meet_url: event.meetUrl, decline_note: null },
+        Date.now(),
+      ).catch(async (error: unknown) => {
+        const held = await bookingByPublicId(env.DB, row.public_id).then(
+          (cur) => cur?.gcal_event_id === event.eventId,
+          () => true,
+        );
+        if (!held) {
+          await takeBack();
+          await releaseDecision(env.DB, row).catch(() => {});
+        }
+        throw error;
+      });
+
+      if (confirmed) {
+        const effects = afterVipConfirmed(env, request, confirmed, invite.row.label);
+        if (ctx) ctx.waitUntil(effects);
+        else await effects;
+        return json({ status: 'confirmed', publicId: confirmed.public_id }, 201);
+      }
+      await takeBack();
+      await releaseDecision(env.DB, row).catch(() => {});
+      const current = await bookingByPublicId(env.DB, row.public_id).catch(() => null);
+      if (current?.status !== 'pending') {
+        throw new Error('vip booking lost claim during confirmation');
+      }
+    }
+  }
+
+  const pendingRow = row.decided_at === null ? row : { ...row, decided_at: null };
+  const effects = afterInsert(env, request, dev, pendingRow, cancelToken);
   if (ctx) ctx.waitUntil(effects);
   else await effects;
-  // replyMinutes: the window the /done page states, from the stored row like the received email (DD-31).
   return json({ status: 'pending', publicId: row.public_id, replyMinutes: replyMinutes(row) }, 201);
 }

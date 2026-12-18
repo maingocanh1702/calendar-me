@@ -237,7 +237,7 @@ describe('step (b): Telegram retry (S5, S6, S11, S12)', () => {
     expect(calls).toEqual([]);
     expect(await rowOf()).toEqual(before);
     // Not a retry candidate either (P13's select): the run counts 0, so the row takes no LIMIT slot.
-    expect(lines('log')).toEqual(['cron: 0 expired, 0 notices retried']);
+    expect(lines('log')).toEqual(['cron: 0 expired, 0 notices retried, 0 briefs sent, 0 pruned']);
   });
 
   it('S5 a due row without a message id → expired, not announced', async () => {
@@ -330,7 +330,7 @@ describe('isolation, cap and repeated runs (S7–S9)', () => {
     expect(await rowOf('pub-2')).toMatchObject({ status: 'pending', tg_message_id: 901 });
     expect(announced()).toEqual(['pub-2']);
     expect(lines('error')).toEqual(['cron: expiry failed (Error)']);
-    expect(lines('log')).toEqual(['cron: 0 expired, 1 notices retried']); // the due row is not a retry candidate (P13)
+    expect(lines('log')).toEqual(['cron: 0 expired, 1 notices retried, 0 briefs sent, 0 pruned']); // the due row is not a retry candidate (P13)
   });
 
   it('S8 51 due rows → the 50 with the earliest expires_at expire; 1 stays pending', async () => {
@@ -377,6 +377,6 @@ describe('clients (S10)', () => {
     expect(bot()).toEqual([edit(EXPIRED)]);
     expect(await outbox()).toEqual([]);
     expect(lines('error')).toEqual(['cron pub-1: expired email failed (MailError)']);
-    expect(lines('log')).toEqual(['cron: 1 expired, 0 notices retried']);
+    expect(lines('log')).toEqual(['cron: 1 expired, 0 notices retried, 0 briefs sent, 0 pruned']);
   });
 });

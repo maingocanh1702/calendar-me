@@ -231,10 +231,10 @@ describe('escaping and safety', () => {
   });
 
   it.each([
-    ['receivedEmail', () => receivedEmail({ ...S1, type: 45 }, CANCEL)],
-    ['declinedEmail', () => declinedEmail({ ...S1, type: 45 }, NOTE, BOOK)],
-    ['expiredEmail', () => expiredEmail({ ...S1, type: 45 }, BOOK)],
-  ])('T9 %s throws for a call type outside CALL_TYPES', (_name, build) => {
+    ['receivedEmail', () => receivedEmail({ ...S1, type: 20 }, CANCEL)],
+    ['declinedEmail', () => declinedEmail({ ...S1, type: 20 }, NOTE, BOOK)],
+    ['expiredEmail', () => expiredEmail({ ...S1, type: 20 }, BOOK)],
+  ])('T9 %s throws for an unknown call type', (_name, build) => {
     expect(build).toThrow(/call type/i);
   });
 });

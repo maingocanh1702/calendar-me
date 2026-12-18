@@ -309,9 +309,9 @@ describe('POST /api/cancel: credentials and checks in order (K2, K3)', () => {
     ['absent', undefined, CANCELLED],
     ['null', null, CANCELLED],
     ['of whitespace only', ' \n\t ', CANCELLED],
-    ['of exactly 2 000 units (shown whole, P10)', 'n'.repeat(2_000), `${CANCELLED}\n${'n'.repeat(2_000)}`],
-    ['of 5 000 characters (no limit of its own, P4; Telegram shows its first 1 999 and "…", P10)', 'n'.repeat(5_000), `${CANCELLED}\n${'n'.repeat(1_999)}…`],
-    ['whose unit 1 999 starts a surrogate pair (cut before the pair, P10)', `${'n'.repeat(1_998)}\u{1F600}n`, `${CANCELLED}\n${'n'.repeat(1_998)}…`],
+    ['of exactly 1 700 units (shown whole, P10)', 'n'.repeat(1_700), `${CANCELLED}\n${'n'.repeat(1_700)}`],
+    ['of 5 000 characters (no limit of its own, P4; Telegram shows its first 1 699 and "…", P10)', 'n'.repeat(5_000), `${CANCELLED}\n${'n'.repeat(1_699)}…`],
+    ['whose unit 1 699 starts a surrogate pair (cut before the pair, P10)', `${'n'.repeat(1_698)}\u{1F600}n`, `${CANCELLED}\n${'n'.repeat(1_698)}…`],
     ['with control and zero-width characters', '​Sorry,\r\nsomething\u0007 came up.‮', `${CANCELLED}\nSorry,\nsomething came up.`],
   ];
   it.each(notes)('K3 a note %s → cancelled; the edit shows the cleaned note as its own last line, or no note line', async (_name, note, text) => {
@@ -325,11 +325,12 @@ describe('POST /api/cancel: credentials and checks in order (K2, K3)', () => {
   const MAXIMAL = {
     guest_name: 'N'.repeat(60),
     guest_email: `${'e'.repeat(242)}@example.com`, // 254
+    extra_guests_json: JSON.stringify([`${'a'.repeat(242)}@example.com`, `${'b'.repeat(242)}@example.com`]), // 2 × 254
     topic: 't'.repeat(1_000),
     link: `https://example.com/${'l'.repeat(280)}`, // 300
   };
   const LONG_NOTE = 'x'.repeat(5_000);
-  const CUT = `${'x'.repeat(1_999)}…`;
+  const CUT = `${'x'.repeat(1_699)}…`;
 
   it('K3 a maximal pending request with a 5 000-character note → cancelled; the edit within 4096 characters, ending with the cut note, calendar-only keyboard', async () => {
     await seed(MAXIMAL);
@@ -577,7 +578,7 @@ describe('Telegram is best effort (K11, K12)', () => {
 
   it('K12 the edit throws (a call type it does not know) → still 200 and the notice sent; one log line, public id and class only', async () => {
     const logs = spyLogs();
-    await seed({ ...CONFIRMED, type: 45 });
+    await seed({ ...CONFIRMED, type: 20 });
     expect(await post(creds({ note: 'A private note' }))).toEqual(DONE);
     expect(bot()).toEqual([notice(`${NOTICE}\nA private note`)]);
     expect(logLines(logs)).toEqual(['cancel pub-1: telegram edit failed (Error)']);

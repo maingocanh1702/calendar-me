@@ -1,29 +1,18 @@
-// Google Calendar client for the Worker (spec §5.3; DD-02, DD-13, DD-17; C11): an access token from the
-// owner's refresh token, free/busy over GOOGLE_CALENDAR_IDS, Meet events on `primary`. Contract details:
-// docs/autopilot/notes/L3/READINESS.md R1–R8. Fails closed, never "free"; no error message carries a
-// token or a secret (status codes, calendar ids and Google reason codes only).
-import { CALL_LANGUAGES, CALL_TYPES, HOST, languageName } from '../../data/meet';
+// Google Calendar client for the Worker: an access token from the owner's refresh token,
+// free/busy over GOOGLE_CALENDAR_IDS, and Meet events on `primary`. Fails closed, never "free";
+// no error message carries a token or a secret (status codes, calendar ids and reason codes only).
+import { findCallType, HOST } from '../../data/meet';
 import { isDev, type Env } from './env';
+import { buildAttendees, buildEventDescription, type GoogleBooking, type ManageUrls } from './google-event';
 import * as fake from './google.fake';
 
-/** Google refused or could not be reached; callers keep their state (e.g. the booking stays pending, spec §4). */
+export { buildAttendees, buildEventDescription, parseExtraGuests, type GoogleBooking, type ManageUrls } from './google-event';
+
+/** Google refused or could not be reached; callers keep their state (e.g. the booking stays pending). */
 export class GoogleError extends Error {}
 
-/** The refresh token or the client credentials no longer work: only the owner can fix it (DD-17, DD-22). */
+/** The refresh token or the client credentials no longer work: only the owner can fix it. */
 export class GoogleAuthError extends GoogleError {}
-
-/** The `bookings` columns (spec §5.2) the event needs, so a D1 row can be passed as is (R1). */
-export type GoogleBooking = {
-  public_id: string;
-  type: number;
-  start_utc: number;
-  end_utc: number;
-  guest_name: string;
-  guest_email: string;
-  language: string;
-  topic: string;
-  link: string | null;
-};
 
 type Interval = { start: number; end: number };
 
@@ -32,12 +21,9 @@ const CALENDAR_API = 'https://www.googleapis.com/calendar/v3';
 const AUTH_EXPIRED = 'Google authorization expired — owner must re-run google:auth';
 const EXPIRY_MARGIN_MS = 60_000;
 
-// Access-token cache for the isolate lifetime (spec §5.3, R6).
-// ponytail: concurrent cache misses each refresh (harmless: every token is valid); share the
-// in-flight promise if that ever costs too much.
+// Access-token cache for the isolate lifetime.
 let cached: { token: string; until: number } | undefined;
 
-// The global fetch, read at call time; a network failure becomes a GoogleError like any other.
 async function send(url: string, init: RequestInit): Promise<Response> {
   try {
     return await fetch(url, init);
@@ -46,7 +32,7 @@ async function send(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-/** A valid access token: cached until 60 s before it expires, refreshed with the owner's refresh token (R5, R6). */
+/** A valid access token: cached until 60 s before it expires, refreshed with the owner's refresh token. */
 export async function getAccessToken(env: Env): Promise<string> {
   if (cached && Date.now() < cached.until) return cached.token;
   const { GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN } = env;
@@ -61,7 +47,6 @@ export async function getAccessToken(env: Env): Promise<string> {
       refresh_token: GOOGLE_REFRESH_TOKEN,
     }),
   });
-  // 400 invalid_grant / 401 invalid_client: retrying cannot help, the owner must run google:auth again.
   if (res.status === 400 || res.status === 401) throw new GoogleAuthError(AUTH_EXPIRED);
   if (!res.ok) throw new GoogleError(`Google token endpoint answered ${res.status}`);
   const data = (await res.json().catch(() => null)) as { access_token?: unknown; expires_in?: unknown } | null;
@@ -74,8 +59,6 @@ export async function getAccessToken(env: Env): Promise<string> {
   return token;
 }
 
-// One Calendar API call. A 401 drops the cached token so the next call refreshes it (Google errors
-// guide); this call still fails: no other retry (R6).
 async function calendar(env: Env, method: string, path: string, body?: object): Promise<Response> {
   const token = await getAccessToken(env);
   const res = await send(`${CALENDAR_API}${path}`, {
@@ -89,7 +72,7 @@ async function calendar(env: Env, method: string, path: string, body?: object): 
 
 const parseTime = (value: unknown) => (typeof value === 'string' ? Date.parse(value) : NaN);
 
-/** Busy intervals (unix ms, unsorted, may overlap) of every calendar in GOOGLE_CALENDAR_IDS (DD-13, R4, R5). */
+/** Busy intervals (unix ms, unsorted, may overlap) of every calendar in GOOGLE_CALENDAR_IDS. */
 export async function getBusy(env: Env, fromMs: number, toMs: number): Promise<Interval[]> {
   const ids = env.GOOGLE_CALENDAR_IDS.split(',')
     .map((id) => id.trim())
@@ -119,43 +102,51 @@ export async function getBusy(env: Env, fromMs: number, toMs: number): Promise<I
   return busy;
 }
 
-const HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
-
-/** Creates the event with a Meet link on `primary`; Google emails the invite to the guest (spec §5.3, R3). */
-export async function createEvent(env: Env, booking: GoogleBooking): Promise<{ eventId: string; meetUrl: string | null }> {
-  const call = CALL_TYPES.find((t) => t.minutes === booking.type);
+/** Creates the event with a Meet link on `primary`; Google emails the invite to the guest(s). */
+export async function createEvent(
+  env: Env,
+  booking: GoogleBooking,
+  manageUrls?: ManageUrls,
+): Promise<{ eventId: string; meetUrl: string | null }> {
+  const call = findCallType(booking.type);
   if (!call) throw new Error(`createEvent: unknown call type ${booking.type}`);
-  const lines = [`Topic: ${booking.topic}`];
-  if (CALL_LANGUAGES.length > 1) lines.push(`Language: ${languageName(booking.language)}`);
-  if (booking.link) lines.push(`Link: ${booking.link}`);
   const res = await calendar(env, 'POST', '/calendars/primary/events?conferenceDataVersion=1&sendUpdates=all', {
     summary: `${booking.guest_name} × ${HOST.shortName} · ${call.name}`, // plain text: not escaped
-    description: escapeHtml(lines.join('\n')), // Google: "Can contain HTML" (CONTEXT §2 rule 8)
+    description: buildEventDescription(booking, manageUrls), // Google: "Can contain HTML"
     start: { dateTime: new Date(booking.start_utc).toISOString() },
     end: { dateTime: new Date(booking.end_utc).toISOString() },
-    attendees: [{ email: booking.guest_email }],
+    attendees: buildAttendees(booking),
     conferenceData: { createRequest: { requestId: booking.public_id, conferenceSolutionKey: { type: 'hangoutsMeet' } } },
   });
   if (!res.ok) throw new GoogleError(`events.insert answered ${res.status}`);
   const data = (await res.json().catch(() => null)) as { id?: unknown; hangoutLink?: unknown } | null;
   if (typeof data?.id !== 'string') throw new GoogleError('events.insert answer has no event id');
-  // The Meet link is created asynchronously and can be missing from this answer (C11: null).
   return { eventId: data.id, meetUrl: typeof data.hangoutLink === 'string' ? data.hangoutLink : null };
 }
 
-/** Deletes the event and emails the guest; an event already gone (404, 410) counts as deleted (R8). */
+/** Moves an existing event to `[startUtc, endUtc]` and notifies attendees (keeps Meet link). */
+export async function updateEventTime(env: Env, eventId: string, startUtc: number, endUtc: number): Promise<void> {
+  if (!eventId || eventId === '.' || eventId === '..') throw new Error('updateEventTime: empty or dot-segment event id');
+  if (!Number.isFinite(startUtc) || !Number.isFinite(endUtc) || endUtc <= startUtc) {
+    throw new RangeError('updateEventTime: invalid start/end times');
+  }
+  const res = await calendar(env, 'PATCH', `/calendars/primary/events/${encodeURIComponent(eventId)}?sendUpdates=all`, {
+    start: { dateTime: new Date(startUtc).toISOString() },
+    end: { dateTime: new Date(endUtc).toISOString() },
+  });
+  if (!res.ok) throw new GoogleError(`events.patch answered ${res.status}`);
+}
+
+/** Deletes the event and emails the guest; an event already gone (404, 410) counts as deleted. */
 export async function deleteEvent(env: Env, eventId: string): Promise<void> {
-  // An empty id would address the events collection, and '.' or '..' (kept by encodeURIComponent, resolved
-  // as dot segments by the URL parser) the collection or the calendar: their 404 would read as "deleted".
   if (!eventId || eventId === '.' || eventId === '..') throw new Error('deleteEvent: empty or dot-segment event id');
   const res = await calendar(env, 'DELETE', `/calendars/primary/events/${encodeURIComponent(eventId)}?sendUpdates=all`);
   if (!res.ok && res.status !== 404 && res.status !== 410) throw new GoogleError(`events.delete answered ${res.status}`);
 }
 
-const real = { getBusy, createEvent, deleteEvent };
+const real = { getBusy, createEvent, updateEventTime, deleteEvent };
 
-/** The DEV_MODE fake on localhost (C5), else the real client (R2). */
+/** The DEV_MODE fake on localhost, else the real client. */
 export function googleFor(env: Env, request: Request): typeof real {
   return isDev(env, request) ? fake : real;
 }

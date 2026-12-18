@@ -1,7 +1,7 @@
 ---
 // `/privacy` — plain-English privacy summary (also linked from the Google OAuth consent screen).
 import Base from '../layouts/Base.astro';
-import { HOST } from '../data/meet';
+import { HOST, RETENTION_DAYS } from '../data/meet';
 ---
 
 <Base title="Privacy">
@@ -10,15 +10,23 @@ import { HOST } from '../data/meet';
     <p>What this booking site keeps when you request a call, and why.</p>
     <h2>What is stored</h2>
     <p>
-      What you enter in the form (name, email, call language, topic, and the optional link), the time you picked, and your time zone. A
-      salted hash of your IP address is kept to limit repeated requests.
+      What you enter in the form (name, email, any optional extra guest emails, call language, topic and the optional link), the time you
+      picked and your time zone. A salted hash of your IP address is kept to limit repeated requests.
     </p>
     <h2>How long</h2>
-    <p>Booking rows are kept only as long as needed to manage and review requests, and can be purged periodically by the host.</p>
+    <p>Booking rows are automatically deleted {RETENTION_DAYS} days after the slot (or after decline, expiry or cancel).</p>
+    <h2>Browser storage</h2>
+    <p>
+      To save you from retyping on future visits, your browser keeps two keys in <code>localStorage</code>: <code>meets.guest</code> (your
+      name, email, call language and optional link, saved after you send a request — never your topic) and <code>meets.clock</code> (your
+      12-hour or 24-hour clock choice). Both stay on your device only; you can remove <code>meets.guest</code> anytime with the “Not you?
+      Clear” link on the booking form.
+    </p>
     <h2>Google Calendar</h2>
     <p>
-      The site reads the host calendar’s free/busy times to show open slots. When the host approves a request, it creates a calendar event
-      with a Google Meet link and you as the guest. It deletes only events it created.
+      The site reads the host calendar’s free/busy times to show open slots. When a request is approved, it creates a calendar event with a
+      Google Meet link and sends the invite to you and any extra guest emails you added as attendees. The event description includes the
+      reschedule and cancel links, which are visible to all attendees. It deletes only events it created.
     </p>
     <h2>Contact</h2>
     <p>Questions about your data: <a href={`mailto:${HOST.contactEmail}`}>{HOST.contactEmail}</a></p>

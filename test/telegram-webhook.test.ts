@@ -600,7 +600,7 @@ describe('the acted message, changes in the middle of a decision, unexpected err
 
   it('Approve, createEvent throws a plain Error (a call type it does not know) → 500 JSON, the claim released, no delete, one log line with the class only', async () => {
     const logs = spyLogs();
-    const before = await seed({ type: 45 });
+    const before = await seed({ type: 20 });
     const r = await hook(press('a:pub-1'));
     expect({ status: r.status, body: r.body, noStore: r.noStore }).toEqual(SERVER_ERROR);
     expect(await rowOf()).toEqual(before);
@@ -728,7 +728,7 @@ const WALKTHROUGH = [
   "#1 telegram.new {\"publicId\":\"<id-A>\"}",
   "#2 mail {\"to\":\"ana@example.com\",\"subject\":\"I got your request for Tue, Jan 12\",\"note\":false}",
   "#3 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"New call request · Quick chat, 30 min\\n\\nTue 12 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nAna Lee · ana@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Approve\",\"callback_data\":\"a:<id-A>\"},{\"text\":\"Decline\",\"callback_data\":\"d:<id-A>\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/12\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
-  "#4 google.create {\"eventId\":\"dev-<id-A>\",\"publicId\":\"<id-A>\"}",
+  "#4 google.create {\"eventId\":\"dev-<id-A>\",\"publicId\":\"<id-A>\",\"description\":\"Topic: Slow travel and the books that changed my mind\\n\\nNeed to make changes?\\nReschedule: https://book.example.com/reschedule?id=<id-A>&amp;token=<token>\\nCancel: https://book.example.com/cancel?id=<id-A>&amp;token=<token>\"}",
   "#5 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-A>,\"text\":\"New call request · Quick chat, 30 min\\n\\nTue 12 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nAna Lee · ana@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nApproved. Invite with Meet link sent to ana@example.com.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/12\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
   "#6 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-1\"}",
   "#7 telegram.new {\"publicId\":\"<id-B>\"}",

@@ -1,9 +1,8 @@
-// Shared pieces of the guest emails (spec §5.4, design 09, DD-12): a small block model that both the
-// plain-text and the HTML part are rendered from (the copy is written once), the one HTML escape,
-// guest-zone date and time wording (R9) and the call line (R10). Pure: no I/O, no secrets.
-import { CALL_TYPES } from '../../../data/meet';
+// Shared pieces of the guest emails: a small block model that both the plain-text and HTML parts
+// are rendered from, the one HTML escape, guest-zone date/time wording, and call line. Pure: no I/O, no secrets.
+import { findCallType } from '../../../data/meet';
 
-/** The `bookings` columns the emails read (spec §5.2). A row may carry more; none of it is rendered (R13). */
+/** The `bookings` columns the emails read. */
 export interface EmailBooking {
   guest_name: string;
   guest_tz: string;
@@ -24,9 +23,8 @@ export type Block =
   | { kind: 'box'; lines: [title: string, when: string, where: string] }
   | { kind: 'note'; text: string }
   | { kind: 'button'; label: string; url: string }
-  | { kind: 'footer'; lead: string; label: string; url: string };
+  | { kind: 'footer'; lead: string; label: string; url: string; secondaryLabel?: string; secondaryUrl?: string };
 
-// Wording of the day and time, in the guest's zone (R9). Platform Intl only (RO-L2-a, C4).
 const partsOf = (format: Intl.DateTimeFormat, ms: number): Record<string, string> =>
   Object.fromEntries(format.formatToParts(ms).map((part) => [part.type, part.value]));
 
@@ -40,8 +38,8 @@ export function formatDay(startMs: number, tz: string): string {
 }
 
 /**
- * `2:00–3:00 PM`, or `11:30 PM–12:30 AM` when the period changes. Assembled from parts because
- * format() can put U+202F before AM/PM; here the separator is always one ASCII space (R9).
+ * `2:00–3:00 PM`, or `11:30 PM–12:30 AM` when the period changes. Assembled from parts so the separator
+ * before AM/PM is always one ASCII space.
  */
 function formatTimeRange(startMs: number, endMs: number, tz: string): string {
   const clock = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true });
@@ -53,24 +51,23 @@ function formatTimeRange(startMs: number, endMs: number, tz: string): string {
     : `${hm(start)} ${start.dayPeriod}–${hm(end)} ${end.dayPeriod}`;
 }
 
-/** `Tue, Dec 22 · 2:00–3:00 PM (Australia/Sydney)` (R9). */
+/** `Tue, Dec 22 · 2:00–3:00 PM (Australia/Sydney)`. */
 export const detailLine = (b: EmailBooking): string =>
   `${formatDay(b.start_utc, b.guest_tz)} · ${formatTimeRange(b.start_utc, b.end_utc, b.guest_tz)} (${b.guest_tz})`;
 
-/** The CALL_TYPES entry (C3) for a booking `type`. Throws for any other value: a corrupt row is never rendered (R10). */
+/** The call type entry for a booking `type` (public or invite). Throws for any other value. */
 export function callType(type: number) {
-  const call = CALL_TYPES.find((c) => c.minutes === type);
+  const call = findCallType(type);
   if (!call) throw new RangeError(`Unknown call type: ${type}`);
   return call;
 }
 
-/** `Deep dive · 60 min` (R10). */
+/** `Deep dive · 60 min`. */
 export function callLine(type: number): string {
   const { name, minutes } = callType(type);
   return `${name} · ${minutes} min`;
 }
 
-// Text part: blocks separated by one blank line; links written out as `<label>: <url>` (R12).
 const textOf = (b: Block): string => {
   switch (b.kind) {
     case 'para':
@@ -81,12 +78,12 @@ const textOf = (b: Block): string => {
     case 'button':
       return `${b.label}: ${b.url}`;
     case 'footer':
-      return `${b.lead} ${b.label}: ${b.url}`;
+      return b.secondaryLabel && b.secondaryUrl
+        ? `${b.lead}\n${b.label}: ${b.url}\n${b.secondaryLabel}: ${b.secondaryUrl}`
+        : `${b.lead} ${b.label}: ${b.url}`;
   }
 };
 
-// HTML part (R12): inline styles from design 09, block layout (no flex: email clients), no script,
-// link or image. The one escape is applied to every string, copy and dynamic values alike, URLs included.
 const HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
 
@@ -114,13 +111,17 @@ const htmlOf = (b: Block): string => {
       ].join('\n');
     }
     case 'note':
-      // The host's note can span several lines: each break (LF, CRLF or lone CR) becomes <br>. Escape first,
-      // so the <br> written here is the only markup added.
       return `<p style="margin: 0 0 16px; padding-left: 14px; border-left: 2px solid ${ACCENT}; color: ${NOTE_INK}">${escapeHtml(b.text).replace(/\r\n|\r|\n/g, '<br>')}</p>`;
     case 'button':
       return `<p style="margin: 0 0 16px"><a href="${escapeHtml(b.url)}" style="display: inline-block; height: 44px; line-height: 44px; padding: 0 20px; border-radius: 4px; background: ${INK}; color: ${PAPER}; font-family: ${SANS}; font-size: 15px; font-weight: 600; text-decoration: none">${escapeHtml(b.label)}</a></p>`;
-    case 'footer':
-      return `<p style="margin: 0; padding-top: 16px; border-top: 1px solid ${RULE}; font-family: ${SANS}; font-size: 14px; color: ${MUTED}">${escapeHtml(b.lead)} <a href="${escapeHtml(b.url)}" style="color: ${INK}; font-weight: 600">${escapeHtml(b.label)}</a></p>`;
+    case 'footer': {
+      const first = `<a href="${escapeHtml(b.url)}" style="color: ${INK}; font-weight: 600">${escapeHtml(b.label)}</a>`;
+      const second =
+        b.secondaryLabel && b.secondaryUrl
+          ? ` · <a href="${escapeHtml(b.secondaryUrl)}" style="color: ${INK}; font-weight: 600">${escapeHtml(b.secondaryLabel)}</a>`
+          : '';
+      return `<p style="margin: 0; padding-top: 16px; border-top: 1px solid ${RULE}; font-family: ${SANS}; font-size: 14px; color: ${MUTED}">${escapeHtml(b.lead)} ${first}${second}</p>`;
+    }
   }
 };
 

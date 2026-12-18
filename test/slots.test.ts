@@ -204,8 +204,8 @@ describe('computeSlots (spec §3, L2 invariants)', () => {
     }
     // Only the round-trip date check catches this one: V8 reads 2027-02-30 as 2027-03-02.
     expect(call({ rangeStartDate: '2027-02-30', rangeEndDate: '2027-02-30' })).toThrow(SlotsInputError);
-    // @ts-expect-error 45 is not a call type (DD-03); the runtime check must reject it too
-    expect(call({ type: 45 })).toThrow(SlotsInputError);
+    // @ts-expect-error 20 is not a supported call type; the runtime check must reject it too
+    expect(call({ type: 20 })).toThrow(SlotsInputError);
     expect(new SlotsInputError('x')).toBeInstanceOf(Error);
     // Fail closed on numbers that cannot be trusted (R5): NaN compares false and would become a free slot.
     expect(call({ nowMs: NaN })).toThrow(SlotsInputError);

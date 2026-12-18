@@ -14,6 +14,7 @@ import {
   HOST,
   HOST_TIME_ZONE,
   HOST_TIME_ZONE_LABEL,
+  MAX_EXTRA_GUESTS,
   PAGE_COPY,
 } from '../../data/meet';
 import { noticeText } from '../../data/reply-window';
@@ -34,7 +35,8 @@ const HOST_GMT = gmtLabel(HOST_TIME_ZONE, Date.now());
 const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFIG.turnstileSiteKey;
 ---
 
-<Base title="Pick a time">
+<Base title="Pick a time" embeddable>
+  <meta slot="head" name="referrer" content="same-origin" />
   <a slot="back" class="hdr-back mobile-only on-time" href="/" aria-label="Back to call types">
     <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
   </a>
@@ -94,6 +96,13 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
       </aside>
 
       <section class="pick on-time" aria-labelledby="pick-title">
+        <div class="pause-banner" id="pause-banner" role="status" hidden>
+          <p class="pause-title">Bookings are currently paused</p>
+          <p class="pause-msg" id="pause-msg" hidden></p>
+          <p class="pause-contact">
+            If you’d like to get in touch in the meantime, email <a href={`mailto:${HOST.contactEmail}`}>{HOST.contactEmail}</a>.
+          </p>
+        </div>
         <div class="cal">
           <h2 id="pick-title" class="desk-only">Select a date and time</h2>
           <div class="month-head">
@@ -112,15 +121,60 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
             <div class="cal-days" id="cal-days"></div>
           </div>
           <div class="tz-field">
-            <label class="tz-label" for="tz">Time zone</label>
-            <select class="input" id="tz"></select>
-            <p class="note desk-only">Detected from your browser. Host time is {HOST_TIME_ZONE_LABEL} (<span data-host-gmt>{HOST_GMT}</span>).</p>
+            <div class="tz-head">
+              <label class="tz-label" id="tz-label" for="tz-trigger">Time zone</label>
+              <div class="clock-toggle" role="group" aria-label="Time format">
+                <button type="button" class="clock-btn" data-clock="12h" aria-pressed="true">12h</button>
+                <button type="button" class="clock-btn" data-clock="24h" aria-pressed="false">24h</button>
+              </div>
+            </div>
+            <div class="tz-picker" id="tz-picker">
+              <button
+                type="button"
+                class="input tz-trigger"
+                id="tz-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="tz-list"
+                aria-labelledby="tz-label tz-value"
+              >
+                <svg class="tz-globe" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18" /></svg>
+                <span class="tz-value" id="tz-value"></span>
+                <span class="tz-now" id="tz-now"></span>
+                <svg class="tz-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              </button>
+              <div class="tz-backdrop mobile-only" id="tz-backdrop" hidden></div>
+              <div class="tz-popover" id="tz-popover" hidden>
+                <div class="tz-sheet-head mobile-only">
+                  <span>Select time zone</span>
+                  <button type="button" class="tz-close" id="tz-close" aria-label="Close time zone picker">Done</button>
+                </div>
+                <div class="tz-search-wrap">
+                  <input
+                    type="text"
+                    class="input tz-search"
+                    id="tz-search"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="tz-list"
+                    aria-label="Search city or time zone"
+                    placeholder="Search city or time zone…"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="tz-list" id="tz-list" role="listbox" aria-labelledby="tz-label"></div>
+                <p class="tz-empty" id="tz-empty" role="status" hidden>No matching time zones.</p>
+              </div>
+            </div>
+            <p class="note desk-only" id="tz-note">Detected from your browser. Host time is {HOST_TIME_ZONE_LABEL} ({HOST_GMT}).</p>
           </div>
         </div>
-        <div class="times-col">
+        <div class="times-col" id="times-col">
           <div class="day-head">
             <p class="day-title" id="day-title"></p>
-            <p class="note">Your time · Host: {HOST_TIME_ZONE_LABEL} (<span data-host-gmt>{HOST_GMT}</span>)</p>
+            <p class="note" id="day-sub">Your time · Host: {HOST_TIME_ZONE_LABEL} ({HOST_GMT})</p>
             <p class="status" id="time-status" role="status" tabindex="-1"></p>
           </div>
           <div class="times" id="times" role="group" aria-labelledby="day-title"></div>
@@ -129,17 +183,28 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
 
       <form class="details on-details" id="details-form" novalidate aria-labelledby="details-title">
         <h2 class="desk-only" id="details-title" tabindex="-1" data-heading="details">Tell me a little about you</h2>
+        <p class="autofill-note" id="autofill-note" hidden>
+          Filled from your last visit.
+          <button type="button" class="autofill-clear" id="autofill-clear">Not you? Clear</button>
+        </p>
         <div class="field-pair">
           <div class="field">
-            <label for="name">Your name</label>
-            <input class="input" id="name" name="name" autocomplete="name" aria-describedby="name-error" />
+            <label for="name">Your name <span class="req" aria-hidden="true">*</span></label>
+            <input class="input" id="name" name="name" autocomplete="name" aria-required="true" aria-describedby="name-error" />
             <span class="field-error" id="name-error"></span>
           </div>
           <div class="field">
-            <label for="email">Email</label>
-            <input class="input" id="email" name="email" type="email" autocomplete="email" aria-describedby="email-error" />
+            <label for="email">Email <span class="req" aria-hidden="true">*</span></label>
+            <input class="input" id="email" name="email" type="email" autocomplete="email" aria-required="true" aria-describedby="email-error" />
             <span class="field-error" id="email-error"></span>
           </div>
+        </div>
+        <div class="guests-block" id="guests-block">
+          <div class="guests-list" id="guests-list" hidden>
+            <span class="guests-label" id="guests-label">Guest emails <span class="optional">(optional, up to {MAX_EXTRA_GUESTS})</span></span>
+          </div>
+          <span class="field-error" id="guests-error" role="alert"></span>
+          <button type="button" class="guests-toggle" id="guests-add">+ Add guest email</button>
         </div>
         {
           CALL_LANGUAGES.length > 1 ? (
@@ -165,11 +230,11 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
           )
         }
         <div class="field">
-          <label for="topic">What would you like to talk about?</label>
-          <textarea class="input" id="topic" name="topic" rows="5" aria-describedby="topic-hint topic-error"></textarea>
+          <label for="topic">What would you like to talk about? <span class="req" aria-hidden="true">*</span></label>
+          <textarea class="input" id="topic" name="topic" rows="5" aria-required="true" aria-describedby="topic-hint topic-error"></textarea>
           <span class="hint">
             <span id="topic-hint">{PAGE_COPY.topicHint}</span>
-            <span class="count desk-only" id="topic-count">{topicCounter('')}</span>
+            <span class="count" id="topic-count">{topicCounter('')}</span>
           </span>
           <span class="field-error" id="topic-error"></span>
         </div>
@@ -190,7 +255,7 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
       </form>
     </div>
 
-    <p class="book-foot desk-only on-time">Only times I’m free are shown. Booking opens <span id="book-notice">{NOTICE_WORDS}</span> ahead and up to {HORIZON_DAYS} days out.</p>
+    <p class="book-foot on-time" id="book-foot">Only times I’m free are shown. Booking opens <span id="book-notice">{NOTICE_WORDS}</span> ahead and up to {HORIZON_DAYS} days out.</p>
     <div class="bar mobile-only on-time">
       <span id="bar-text">Pick a time to continue</span>
       <button type="button" class="btn-primary" id="bar-next" disabled>Next</button>
@@ -201,40 +266,126 @@ const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFI
         <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
       </button>
     </template>
+    <template id="guest-row-template">
+      <div class="guest-row" data-guest-row>
+        <div class="guest-input-wrap">
+          <input class="input guest-input" type="email" autocomplete="off" placeholder="guest@example.com" />
+          <button type="button" class="guest-remove" aria-label="Remove guest email">
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12" /></svg>
+          </button>
+        </div>
+        <span class="field-error" data-guest-error></span>
+      </div>
+    </template>
   </main>
 </Base>
 
 <script>
   import { initDetailsStep } from '../../client/book-details-step';
   import { initTimeStep } from '../../client/book-time-step';
+  import { parseBookQuery } from '../../client/booking-form-rules';
+  import { guestDate, type ClockFormat, type Slot } from '../../client/slot-time-formatting';
 
   const root = document.getElementById('book') as HTMLElement;
   const type = Number(root.dataset.type);
+  const query = parseBookQuery(location.search);
+  let lastPicked: { slot: Slot; tz: string; fmt: ClockFormat } | null = null;
+  let pendingTakenNotice: string | null = null;
 
-  /** Shows step 1 ("time") or step 2 ("details") and, unless `focusHeading` is false, moves focus to its heading at this width. */
+  const PREFILL_PARAMS = ['name', 'email', 'lang', 'topic', 'link'];
+
+  function stepUrl(step: 'time' | 'details', picked?: { slot: Slot; tz: string }): string {
+    const url = new URL(location.href);
+    for (const key of PREFILL_PARAMS) url.searchParams.delete(key);
+    if (step === 'details' && picked) {
+      url.searchParams.set('date', guestDate(picked.slot.startMs, picked.tz));
+      url.searchParams.set('tz', picked.tz);
+      url.searchParams.set('slot', picked.slot.start);
+    } else {
+      url.searchParams.delete('slot');
+    }
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
+
   function setStep(step: 'time' | 'details', focusHeading = true) {
     document.body.dataset.step = step;
     document.title = step === 'details' ? 'Your details' : 'Pick a time';
+    window.scrollTo({ top: 0, behavior: 'instant' });
     if (!focusHeading) return;
     const headings = Array.from(document.querySelectorAll<HTMLElement>(`[data-heading="${step}"]`));
-    headings.find((h) => h.offsetParent !== null)?.focus();
+    headings.find((h) => h.offsetParent !== null)?.focus({ preventScroll: true });
   }
 
-  // slot_taken: back to step 1 without the heading focus; reload() focuses the status line holding the notice.
+  try {
+    history.replaceState({ step: 'time' }, '', stepUrl('time'));
+  } catch {
+    // History API unavailable in restricted contexts.
+  }
+
   const details = initDetailsStep(
     type,
     root.dataset.name ?? '',
     (notice) => {
+      lastPicked = null;
+      const state = history.state as { step?: unknown } | null;
+      if (state?.step === 'details') {
+        pendingTakenNotice = notice;
+        history.back();
+        return;
+      }
       setStep('time', false);
       void time.reload(notice);
     },
-    root.dataset.turnstileKey || undefined,
+    query.prefill,
+    { turnstileSiteKey: root.dataset.turnstileKey || undefined },
   );
-  const time = initTimeStep(type, (slot, tz) => {
-    details.show(slot, tz);
-    setStep('details');
-  });
+
+  const time = initTimeStep(
+    type,
+    (slot, tz, fmt) => {
+      lastPicked = { slot, tz, fmt };
+      details.show(slot, tz, fmt);
+      setStep('details');
+      try {
+        history.pushState({ step: 'details', start: slot.start }, '', stepUrl('details', { slot, tz }));
+      } catch {
+        // ignore
+      }
+    },
+    { date: query.date, tz: query.tz, slot: query.slot },
+  );
+
   for (const button of Array.from(document.querySelectorAll('[data-change-time]'))) {
-    button.addEventListener('click', () => setStep('time'));
+    button.addEventListener('click', () => {
+      const state = history.state as { step?: unknown } | null;
+      if (state?.step === 'details') {
+        history.back();
+      } else {
+        setStep('time');
+      }
+    });
   }
+
+  window.addEventListener('popstate', (event) => {
+    if (pendingTakenNotice !== null) {
+      const notice = pendingTakenNotice;
+      pendingTakenNotice = null;
+      setStep('time', false);
+      void time.reload(notice);
+      return;
+    }
+    const state = event.state as { step?: unknown } | null;
+    if (state?.step === 'details' && lastPicked) {
+      const activeTz = time.getZone();
+      details.show(lastPicked.slot, activeTz, time.getClockFormat());
+      try {
+        history.replaceState({ step: 'details', start: lastPicked.slot.start }, '', stepUrl('details', { slot: lastPicked.slot, tz: activeTz }));
+      } catch {
+        // ignore
+      }
+      setStep('details', true);
+    } else {
+      setStep('time', true);
+    }
+  });
 </script>

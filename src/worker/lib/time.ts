@@ -3,6 +3,16 @@
 import { HOST_TIME_ZONE } from '../../data/meet';
 
 export const MINUTE_MS = 60_000;
+export const DAY_MS = 24 * 60 * MINUTE_MS;
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** True only for a real calendar date 'YYYY-MM-DD' (rejects '2027-02-30', '2027-1-05', ''). */
+export function isRealDate(date: string): boolean {
+  if (!ISO_DATE_RE.test(date)) return false;
+  const ms = Date.parse(`${date}T00:00:00Z`);
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 10) === date;
+}
 
 const clocks = new Map<string, Intl.DateTimeFormat>();
 
@@ -46,4 +56,13 @@ export function hostTimeToMs(date: string, minuteOfDay: number, timeZone = HOST_
   const wall = Date.parse(`${date}T00:00:00Z`) + minuteOfDay * MINUTE_MS;
   const first = wall - offsetMsAt(clock, wall);
   return wall - offsetMsAt(clock, first);
+}
+
+/** `'GMT+11'`, `'GMT+5:30'`, `'GMT-5'`, `'GMT+0'`: the offset of IANA zone `tz` at instant `ms`. */
+export function zoneGmtLabel(tz: string, ms: number): string {
+  const at = Math.floor(ms / MINUTE_MS) * MINUTE_MS;
+  const offsetMin = Math.round(offsetMsAt(wallClock(tz), at) / MINUTE_MS);
+  const abs = Math.abs(offsetMin);
+  const minutes = abs % 60 ? `:${String(abs % 60).padStart(2, '0')}` : '';
+  return `GMT${offsetMin < 0 ? '-' : '+'}${Math.floor(abs / 60)}${minutes}`;
 }

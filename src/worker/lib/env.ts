@@ -18,6 +18,8 @@ export interface Env {
   RESEND_API_KEY?: string;
   TURNSTILE_SECRET?: string;
   IP_SALT?: string;
+  /** HMAC secret for deterministic Reschedule/Cancel manage links. */
+  MANAGE_TOKEN_SECRET?: string;
   /** `"1"` on a developer machine only; ignored unless the request host is localhost. */
   DEV_MODE?: string;
 }

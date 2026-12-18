@@ -217,7 +217,7 @@ describe('GET /api/slots (R4)', () => {
     expect(fetches).toEqual([]);
     // The one D1 call is the notice read (DD-31); here it fails, so the notice is the default 24 h.
     expect(touched).toEqual(['prepare']);
-    expect(error.mock.calls).toEqual([['settings: notice read failed (Error)']]);
+    expect(error.mock.calls).toEqual([['settings: read failed (Error)']]);
   });
 
   describe("T7 the owner's notice (DD-31)", () => {

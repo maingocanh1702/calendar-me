@@ -1,18 +1,31 @@
-// The cron, every 15 min (spec §2 item 7, §3 "Pending expiry", §4, §5.1 `scheduled`; DD-04, DD-08, DD-10; L7 READINESS
-// P11–P14 and its decision table): (a) expire due pending requests, (b) retry request messages that never reached
-// Telegram. Every row has its own catch and a failing step (a) does not stop (b), so a run never rejects.
-import { claimDecision, expireDue, releaseDecision, unsentPending, type BookingRow } from './lib/db';
+// The 15-minute cron job:
+// (a) expire due pending requests,
+// (b) retry request messages that never reached Telegram,
+// (c) send one host pre-call Telegram brief for confirmed calls starting within the lookahead window (claimed before send, no retry),
+// (d) prune booking, dev_outbox, and unreferenced invite_links rows older than the retention period (capped at RUN_CAP per run).
+// Every step and row has its own catch so one failure never stops the rest and a run never rejects.
+import { PRECALL_WINDOW_MS, RETENTION_MS } from '../data/meet';
+import {
+  claimDecision,
+  claimHostBrief,
+  expireDue,
+  pruneOldBookings,
+  pruneOldDevOutbox,
+  pruneOldInviteLinks,
+  releaseDecision,
+  unsentPending,
+  upcomingForBrief,
+  type BookingRow,
+} from './lib/db';
 import type { Env } from './lib/env';
 import { expiredEmail, sendMail } from './lib/mail';
 import { sendMail as sendDevMail } from './lib/mail.fake';
 import { errorName } from './lib/security';
-import { devTelegram, editStatus, notifyNew } from './lib/telegram';
+import { devTelegram, editStatus, notifyNew, sendPreCallBrief } from './lib/telegram';
 
-// Technical lane constants (P14), not booking rules (C3).
-const RUN_CAP = 50; // rows per run, expiry first
-const RETRY_AFTER_MS = 60_000; // a younger request can still be in its own first send (bookings.ts afterInsert)
+export const RUN_CAP = 50; // rows per run, expiry first
+const RETRY_AFTER_MS = 60_000; // a younger request can still be in its own first send
 
-// One step for one row, in its own catch. Logged: the public id and the error class only (P14).
 async function attempt(row: BookingRow, what: string, step: () => Promise<void>) {
   try {
     await step();
@@ -22,13 +35,14 @@ async function attempt(row: BookingRow, what: string, step: () => Promise<void>)
 }
 
 export async function runCron(env: Env): Promise<void> {
-  const now = Date.now(); // the run's clock for the two selects (P11); each retry claim takes its own (P13)
-  // No request host to check (C5): DEV_MODE alone picks the fakes, which only write dev_outbox (P11).
+  const now = Date.now();
+  // No request host to check: DEV_MODE alone picks the fakes, which only write dev_outbox.
   const dev = env.DEV_MODE === '1';
-  const tg = dev ? devTelegram : { notifyNew, editStatus };
+  const tg = dev ? devTelegram : { notifyNew, editStatus, sendPreCallBrief };
+  const tgReady = Boolean(env.TELEGRAM_CHAT_ID && (dev || env.TELEGRAM_BOT_TOKEN));
   const send = dev ? sendDevMail : sendMail;
 
-  // (a) P12: the status first, in one statement, so the slot is always released; then the email and the edit.
+  // (a) Expire due pending requests first so the slot is always released, then email and edit Telegram.
   let expired: BookingRow[] = [];
   try {
     expired = await expireDue(env.DB, now, RUN_CAP);
@@ -40,11 +54,7 @@ export async function runCron(env: Env): Promise<void> {
     await attempt(row, 'telegram edit', () => tg.editStatus(env, row, 'expired'));
   }
 
-  // (b) P13: what is left of the cap. Each candidate is sent under L6's claim, which rechecks `pending` and the lock in
-  // one statement, so a row cancelled, expired, announced or claimed after the select is never announced. The claim
-  // is dated with the claim time, as L6's withClaim, so a step (a) slower than CLAIM_MS never writes a stale lease; a
-  // row due by then is not announced. notifyNew stores the message id; a failed send throws and leaves it NULL. The
-  // claim is given back on every path.
+  // (b) Retry pending requests whose Telegram message was never stored.
   let unsent: BookingRow[] = [];
   try {
     unsent = await unsentPending(env.DB, now, RETRY_AFTER_MS, RUN_CAP - expired.length);
@@ -64,5 +74,48 @@ export async function runCron(env: Env): Promise<void> {
     });
   }
 
-  console.log(`cron: ${expired.length} expired, ${unsent.length} notices retried`);
+  // (c) Host pre-call Telegram brief for confirmed calls starting within (now, now + PRECALL_WINDOW_MS].
+  // Atomic claim BEFORE sending guarantees at most one brief per booking; a send failure is not retried.
+  let briefsSent = 0;
+  if (tgReady) {
+    const briefNow = Date.now();
+    let upcoming: BookingRow[] = [];
+    try {
+      upcoming = await upcomingForBrief(env.DB, briefNow, PRECALL_WINDOW_MS, RUN_CAP);
+    } catch (error) {
+      console.error(`cron: pre-call brief query failed (${errorName(error)})`);
+    }
+    for (const row of upcoming) {
+      await attempt(row, 'pre-call brief', async () => {
+        const at = Date.now();
+        const claimed = await claimHostBrief(env.DB, row.id, at, PRECALL_WINDOW_MS);
+        if (!claimed) return;
+        await tg.sendPreCallBrief(env, claimed, at);
+        briefsSent += 1;
+      });
+    }
+  }
+
+  // (d) Retention cleanup, capped at RUN_CAP rows per table per run.
+  const retentionCutoff = now - RETENTION_MS;
+  let prunedBookings = 0;
+  try {
+    prunedBookings = await pruneOldBookings(env.DB, retentionCutoff, RUN_CAP);
+  } catch (error) {
+    console.error(`cron: retention bookings failed (${errorName(error)})`);
+  }
+  try {
+    await pruneOldDevOutbox(env.DB, retentionCutoff, RUN_CAP);
+  } catch (error) {
+    console.error(`cron: retention outbox failed (${errorName(error)})`);
+  }
+  try {
+    await pruneOldInviteLinks(env.DB, retentionCutoff, RUN_CAP);
+  } catch (error) {
+    console.error(`cron: retention invite_links failed (${errorName(error)})`);
+  }
+
+  console.log(
+    `cron: ${expired.length} expired, ${unsent.length} notices retried, ${briefsSent} briefs sent, ${prunedBookings} pruned`,
+  );
 }

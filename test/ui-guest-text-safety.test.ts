@@ -65,9 +65,11 @@ describe('guest text is plain text (I1)', () => {
   });
 });
 
-describe('cancel token (L8 READINESS run 2, I19)', () => {
-  it('/cancel sets referrer policy same-origin in <head>, before the font stylesheet request', () => {
+describe('cancel, reschedule & invite tokens', () => {
+  it('/cancel, /reschedule and /invite set referrer policy same-origin in <head>, before the font stylesheet request', () => {
     expect(SOURCES['../src/pages/cancel.astro']).toMatch(/<meta\s+slot="head"\s+name="referrer"\s+content="same-origin"\s*\/>/);
+    expect(SOURCES['../src/pages/reschedule.astro']).toMatch(/<meta\s+slot="head"\s+name="referrer"\s+content="same-origin"\s*\/>/);
+    expect(SOURCES['../src/pages/invite.astro']).toMatch(/<meta\s+slot="head"\s+name="referrer"\s+content="same-origin"\s*\/>/);
     expect(SOURCES['../src/layouts/Base.astro']).toMatch(/<head>[\s\S]*<slot name="head" \/>[\s\S]*fonts\.googleapis\.com[\s\S]*<\/head>/);
   });
 });

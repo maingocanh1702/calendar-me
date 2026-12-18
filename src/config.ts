@@ -1,9 +1,9 @@
 /**
  * Central site, host, and booking configuration.
  *
- * Edit this file (plus `[vars]` in `wrangler.toml` for Cloudflare Worker runtime values)
- * to personalize your booking page. Both the Astro frontend and the Cloudflare Worker
- * import their rules and branding from here.
+ * Edit this file (plus `[vars]` in `wrangler.toml` for Cloudflare Worker runtime values, and
+ * `public/_headers` if you embed the booking page on your own domain) to personalize your booking
+ * site. Both the Astro frontend and the Cloudflare Worker import their rules and branding from here.
  */
 
 export interface CallTypeConfig {
@@ -32,7 +32,7 @@ export const SITE_CONFIG = {
     name: 'Alex Rivera',
     /** Short/first name used in email signatures, page titles, and calendar event titles. */
     shortName: 'Alex',
-    /** 1–2 letter monogram displayed inside the header badge. */
+    /** 1–2 letter monogram displayed inside the header badge and browser favicon. */
     monogram: 'AR',
     /** Public contact email shown on the landing page, privacy page, and fallback notices. */
     contactEmail: 'hi@example.com',
@@ -57,6 +57,13 @@ export const SITE_CONFIG = {
   turnstileSiteKey: '1x00000000000000000000AA',
 
   /**
+   * External origins allowed to embed `/` and `/book/*` inside an iframe (`?embed=1`).
+   * Keep `public/_headers` in sync with these origins for Cloudflare Workers Static Assets.
+   * Token-bearing pages (`/cancel`, `/reschedule`, `/invite`) always enforce `frame-ancestors 'none'`.
+   */
+  embedAllowedOrigins: ['https://example.com'] as readonly string[],
+
+  /**
    * Call languages guests can pick on the booking form.
    * - 1 language: the language picker is hidden and that code is submitted automatically.
    * - 2+ languages: pill buttons appear on the form and the chosen language is included in Telegram + Calendar.
@@ -69,7 +76,7 @@ export const SITE_CONFIG = {
     { code: 'en', name: 'English' },
   ] as const satisfies readonly LanguageOption[],
 
-  /** Call types offered on `/` and `/book/[type]`. */
+  /** Public call types offered on `/` and `/book/[type]`. */
   callTypes: [
     {
       minutes: 30,
@@ -84,6 +91,17 @@ export const SITE_CONFIG = {
       badge: 'badge-firefly',
     },
   ] as const satisfies readonly CallTypeConfig[],
+
+  /** Call durations supported for private single-use/VIP links created via Telegram `/link`. */
+  inviteCallTypes: [
+    { minutes: 15, name: 'Quick intro' },
+    { minutes: 30, name: 'Quick chat' },
+    { minutes: 45, name: 'Focused chat' },
+    { minutes: 60, name: 'Deep dive' },
+  ] as const,
+
+  /** Default label shown on `/invite` and calendar events for `/link <duration> vip` links. */
+  vipInviteLabel: 'VIP chat',
 
   /** Availability window, buffers, and anti-abuse caps. */
   schedule: {
@@ -103,14 +121,30 @@ export const SITE_CONFIG = {
     horizonDays: 30,
     /** Buffer kept free before and after every busy calendar block and pending request, in minutes. */
     bufferMin: 15,
-    /** Maximum confirmed + pending calls per host day. */
+    /** Default maximum confirmed + pending calls per host day when no `/cap` setting is stored. */
     dailyCapCalls: 3,
+    /** Daily cap choices selectable from Telegram via `/cap`. */
+    dailyCapChoices: [1, 2, 3, 4, 5, 6] as const,
+    /** Maximum length of the optional guest-facing `/pause <reason>` message. */
+    pauseMessageMax: 200,
     /** Maximum hours a pending request stays held before expiring. */
     pendingTtlHours: 24,
     /** Maximum hours before slot start when a pending request expires (capped at half the active notice). */
     pendingExpireBeforeStartHours: 12,
     /** Maximum simultaneous active requests (pending, or confirmed in the future) per guest email. */
     perEmailActiveCap: 2,
+    /** Maximum number of times a guest may reschedule one booking via `/reschedule`. */
+    maxReschedules: 2,
+    /** Maximum length of the optional guest note sent when rescheduling. */
+    rescheduleNoteMax: 500,
+    /** Maximum number of optional co-attendee emails a guest can add on the booking form. */
+    maxExtraGuests: 2,
+    /** Lookahead window for the 15-minute cron to send one host pre-call Telegram brief, in minutes. */
+    preCallBriefWindowMin: 35,
+    /** Days after end/decision before the cron automatically purges old rows from D1. */
+    retentionDays: 90,
+    /** Default lifetime of newly created single-use Telegram `/link` invites, in days. */
+    inviteDefaultTtlDays: 14,
   },
 
   /** Page copy shown on `/` and `/book/[type]`. Customize to fit your use case. */

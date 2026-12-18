@@ -32,8 +32,12 @@ npx wrangler --version
 1. Edit [`src/config.ts`](./src/config.ts):
    - Set `host.name`, `host.shortName`, `host.monogram`, `host.contactEmail`, `host.siteUrl`, `host.siteLabel`.
    - Set `host.timeZone` (any valid IANA time zone such as `America/New_York`, `Europe/London`, `Asia/Ho_Chi_Minh`, or `UTC`) and `host.timeZoneLabel` (e.g. `New York`, `London`, `Vietnam`, `UTC`).
-   - Adjust `languages`, `callTypes`, `schedule`, and `copy` as desired.
-2. Edit `[vars]` in [`wrangler.toml`](./wrangler.toml):
+   - Set `embedAllowedOrigins` to the origin(s) allowed to iframe your public booking pages (`?embed=1`), e.g. `['https://yourdomain.com']` (or `[]` to disable embedding).
+   - Adjust `languages`, `callTypes`, `inviteCallTypes`, `schedule`, and `copy` as desired.
+2. Update static assets:
+   - Edit [`public/favicon.svg`](./public/favicon.svg) with your 2-letter monogram.
+   - Edit [`public/_headers`](./public/_headers) so `frame-ancestors 'self' https://yourdomain.com` matches `embedAllowedOrigins` (never use `*`, and keep `'none'` on `/cancel`, `/reschedule`, `/invite`).
+3. Edit `[vars]` in [`wrangler.toml`](./wrangler.toml):
    - `SITE_URL` — your public booking URL without a trailing slash (e.g. `https://book.yourdomain.com`).
    - `HOST_NAME` — your display name used in the email `From:` header (`HOST_NAME <MAIL_FROM>`).
    - `MAIL_FROM` — your verified Resend sender address (e.g. `hi@yourdomain.com`).
@@ -75,7 +79,7 @@ npx wrangler d1 migrations list DB --remote
 npx wrangler d1 execute DB --remote --command "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
 ```
 
-You should see no unapplied migrations, and the tables `bookings`, `dev_outbox`, and `settings`.
+You should see no unapplied migrations (`0001`–`0006`), and the 5 tables `bookings`, `date_overrides`, `dev_outbox`, `invite_links`, and `settings`.
 
 ---
 
@@ -203,10 +207,13 @@ unset GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
 
 ## 5. Set Up Resend (Transactional Guest Emails)
 
-The Worker sends three guest emails via the Resend HTTP API (`src/worker/lib/mail.ts`):
-- **Request received** (includes the private `/cancel` link)
+The Worker sends four guest emails via the Resend HTTP API (`src/worker/lib/mail.ts`):
+- **Request received** (includes private `/reschedule` and `/cancel` links)
+- **Request updated** (when a guest moves a pending request before approval)
 - **Request declined** (with your optional personal note)
 - **Request expired**
+
+When a call is **confirmed** (or a confirmed call is rescheduled), Google Calendar sends the official calendar invite / update directly via `sendUpdates=all` (including any optional extra guest emails).
 
 1. Sign up at [resend.com](https://resend.com) and go to **Domains → Add Domain**.
 2. Add your domain (e.g. `yourdomain.com`) and add the DNS records (SPF/DKIM) in Cloudflare DNS until Resend shows **Verified**.
@@ -253,7 +260,7 @@ curl -sS https://<YOUR_WORKER>.workers.dev/api/health
 
 Expected: `{"ok":true}`.
 
-Now attach all **9 secrets** (paste each value when prompted; the two piped lines run automatically):
+Now attach all **10 secrets** (paste each value when prompted; the three piped lines run automatically):
 
 | Secret | Value |
 |---|---|
@@ -266,6 +273,7 @@ Now attach all **9 secrets** (paste each value when prompted; the two piped line
 | `RESEND_API_KEY` | Resend API key with Sending access (Step 5) |
 | `TURNSTILE_SECRET` | Turnstile Secret Key (Step 3) |
 | `IP_SALT` | Random secret string for salting IP rate-limit hashes |
+| `MANAGE_TOKEN_SECRET` | Random ≥32-byte HMAC secret for deterministic `/reschedule` & `/cancel` links embedded in Google Calendar invites |
 
 ```sh
 npx wrangler secret put GOOGLE_CLIENT_ID
@@ -277,6 +285,7 @@ printf %s "$WEBHOOK_SECRET" | npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler secret put RESEND_API_KEY
 npx wrangler secret put TURNSTILE_SECRET
 openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put IP_SALT
+openssl rand -base64 32 | tr -d '\n' | npx wrangler secret put MANAGE_TOKEN_SECRET
 ```
 
 **Verify:**
@@ -285,7 +294,7 @@ openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put IP_SALT
 npx wrangler secret list
 ```
 
-Confirm all 9 secret names appear, and **`DEV_MODE` is NOT present** (never set `DEV_MODE` in production — the cron job uses `DEV_MODE=1` to switch to fakes).
+Confirm all 10 secret names appear, and **`DEV_MODE` is NOT present** (never set `DEV_MODE` in production — the cron job uses `DEV_MODE=1` to switch to fakes).
 
 ---
 
@@ -311,7 +320,7 @@ Expected: `{"ok":true}` and `200`.
 
 ---
 
-## 9. Register the Telegram Webhook & `/notice` Command
+## 9. Register the Telegram Webhook & Slash Commands
 
 Run this after your custom domain is live:
 
@@ -324,11 +333,25 @@ curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
 curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 ```
 
-Optional — register `/notice` in Telegram's slash-command menu:
+Register all 13 host-ops commands in Telegram's slash-command menu:
 
 ```sh
 curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands" \
-  --data-urlencode 'commands=[{"command":"notice","description":"Set the minimum booking notice"}]'
+  --data-urlencode 'commands=[
+    {"command":"status","description":"Current settings, overrides & upcoming calls"},
+    {"command":"notice","description":"Set minimum booking notice (1/6/12/24h)"},
+    {"command":"cap","description":"Set max calls per day (1..6)"},
+    {"command":"pause","description":"Pause new bookings with optional message"},
+    {"command":"resume","description":"Reopen bookings"},
+    {"command":"off","description":"Mark a date YYYY-MM-DD as off"},
+    {"command":"hours","description":"Set custom hours for a date"},
+    {"command":"clear","description":"Remove a date override"},
+    {"command":"troubleshoot","description":"Explain why slots are free or blocked"},
+    {"command":"slots","description":"List open times to copy & share"},
+    {"command":"link","description":"Create single-use invite link (15/30/45/60 [vip])"},
+    {"command":"links","description":"List active invite links with Revoke buttons"},
+    {"command":"help","description":"Show command help"}
+  ]'
 ```
 
 Clear your temporary shell variables after verifying:
@@ -336,6 +359,25 @@ Clear your temporary shell variables after verifying:
 ```sh
 unset BOT_TOKEN WEBHOOK_SECRET
 ```
+
+### Telegram Command Quick Reference
+
+| Command | Example | Effect |
+|---|---|---|
+| `/status` | `/status` | Show open/paused status, notice, daily cap, upcoming counts, and overrides in the next 30 days |
+| `/notice [1\|6\|12\|24]` | `/notice 6` | Change minimum booking notice (no arg opens inline button menu) |
+| `/cap [1..6]` | `/cap 2` | Change daily call cap (no arg opens inline button menu) |
+| `/pause [reason]` | `/pause Travelling until Friday` | Pause new bookings immediately (optional public banner message, max 200 chars) |
+| `/resume` | `/resume` | Reopen bookings |
+| `/off YYYY-MM-DD` | `/off 2027-01-15` | Close a specific date within the booking horizon (existing calls unaffected) |
+| `/hours YYYY-MM-DD ...` | `/hours 2027-01-16 10:00-12:00,14:00-16:00` | Override hours for a date (supports split windows on `:00`/`:30` boundaries) |
+| `/clear YYYY-MM-DD` | `/clear 2027-01-15` | Restore default hours for a date |
+| `/troubleshoot [date] [mins]` | `/troubleshoot 2027-01-15 60` | Show why every slot on a day is `FREE` or blocked (`CALENDAR_BUSY`, `DAILY_CAP`, `MIN_NOTICE`, etc.) |
+| `/slots [mins] [days]` | `/slots 30 5` | Format open times as copy-pasteable text with booking link |
+| `/link <15\|30\|45\|60> [vip]` | `/link 60 vip` | Mint a single-use 14-day `/invite?code=...` link (`vip` = instant auto-approve + bypass notice) |
+| `/links` | `/links` | List active unused invite links with inline **Revoke** buttons |
+| `/help` | `/help` | Display all commands |
+| *(Reply to request card)* | *(any text)* | Decline that booking request with your reply as the personal note |
 
 ---
 
@@ -357,13 +399,22 @@ npx wrangler tail --format pretty
    curl -sS "https://book.yourdomain.com/api/slots?type=30&from=${D}&to=${D}"
    ```
 3. **Busy sync check:** Create a temporary "TEST busy" event on each calendar listed in `GOOGLE_CALENDAR_IDS` on day `D`, re-run the `/api/slots` check, verify overlapping slots (±15 min buffer) disappear, then delete the test events.
-4. **Full booking lifecycle:**
+4. **Full booking, reschedule, and cancel lifecycle:**
    - Submit a test booking on `https://book.yourdomain.com/` using a secondary email address.
-   - Verify you receive the Telegram request card AND the guest receives the Resend "request received" email with a `/cancel` link.
-   - Tap **Approve** in Telegram → verify the Google Calendar event with a Meet link is created and the invite arrives from the expected organizer (`you@gmail.com` or `hi@yourdomain.com`).
-   - Open the `/cancel` link from the guest email and cancel → verify the event is removed from Google Calendar and Telegram notifies you.
-   - Test `/notice` in Telegram → verify the interactive `1h / 6h / 12h / 24h` menu updates `/api/slots` immediately.
-5. **Cron check:** At the next 15-minute boundary (`:00`, `:15`, `:30`, `:45`), `wrangler tail` logs `cron: 0 expired, 0 notices retried`.
+   - Verify you receive the Telegram request card AND the guest receives the Resend "request received" email with both `/reschedule` and `/cancel` links.
+   - Tap **Approve** in Telegram → verify the Google Calendar event with a Meet link is created, the invite arrives from the expected organizer (`you@gmail.com` or `hi@yourdomain.com`), and the event description includes the Reschedule & Cancel links.
+   - Open the `/reschedule` link and move the call to another slot → verify Google Calendar updates the event in place (same Meet link) and Telegram notifies you.
+   - Open the `/cancel` link and cancel → verify the event is removed from Google Calendar and Telegram notifies you.
+   - Test `/status`, `/notice`, `/cap`, and `/link 30` in Telegram.
+5. **CSP frame-ancestors check:**
+   ```sh
+   for p in / /book/30 /invite /cancel /reschedule; do
+     echo "=== $p ==="
+     curl -sI "https://book.yourdomain.com${p}" | grep -i '^content-security-policy:'
+   done
+   ```
+   Public pages (`/`, `/book/30`) should return `frame-ancestors 'self' https://yourdomain.com` (never `*`); token pages (`/invite`, `/cancel`, `/reschedule`) must return `frame-ancestors 'none'`.
+6. **Cron check:** At the next 15-minute boundary (`:00`, `:15`, `:30`, `:45`), `wrangler tail` logs `cron: 0 expired, 0 notices retried, 0 briefs sent, 0 pruned`.
 
 ---
 
@@ -377,13 +428,16 @@ npx wrangler tail --format pretty
 | No Telegram notification arrives | Check `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. The 15-minute cron automatically retries unsent Telegram notifications. |
 | Telegram buttons do nothing | Run `getWebhookInfo`. A `403` error means `TELEGRAM_WEBHOOK_SECRET` doesn't match the webhook's `secret_token`. No error usually means `TELEGRAM_CHAT_ID` doesn't match your private user/chat ID. |
 | Guest receives no email (`MailError` in logs) | Check Resend Dashboard → Logs: `401/403` = invalid `RESEND_API_KEY`; `422` = `MAIL_FROM` domain not verified in Resend. |
+| Google Calendar event description is missing Reschedule/Cancel links | Set `MANAGE_TOKEN_SECRET` via `openssl rand -base64 32 \| tr -d '\n' \| npx wrangler secret put MANAGE_TOKEN_SECRET`. Note: existing bookings created before setting the secret keep their original random cancel token and continue working cleanly. |
+| Iframe embed (`?embed=1`) is blocked by browser | Ensure your parent site's exact origin (`https://yourdomain.com`) is listed in both `embedAllowedOrigins` in `src/config.ts` and `public/_headers`, then redeploy. |
 
 ---
 
 ## Operations & Known Limits
 
-- **Redeploying:** Any change to `src/config.ts`, `wrangler.toml` `[vars]`, or code requires `npx wrangler deploy`. Secret updates via `npx wrangler secret put` take effect immediately.
+- **Upgrading from v1.x to v2.0.0:** Set `MANAGE_TOKEN_SECRET` first, run `npx wrangler d1 migrations apply DB --remote` (applies `0003`–`0006`) **before** `npx wrangler deploy`, and refresh your Telegram slash commands via `setMyCommands` (Step 9). Existing bookings remain valid.
+- **Redeploying:** Any change to `src/config.ts`, `public/_headers`, `wrangler.toml` `[vars]`, or code requires `npx wrangler deploy`. Secret updates via `npx wrangler secret put` take effect immediately.
 - **Rollback:** Run `npx wrangler deployments list`, then `npx wrangler rollback <VERSION_ID>`.
-- **Cron latency:** Pending requests expire within up to 15 minutes of `expires_at` (`*/15 * * * *`).
+- **Cron latency:** Pending requests expire within up to 15 minutes of `expires_at`, and pre-call briefs fire 20–35 minutes before confirmed calls (`*/15 * * * *`).
 - **Rate limits:** Bookings are capped at 3 requests / 10 minutes and 12 requests / 24 hours per salted IP hash (`src/worker/lib/db.ts`). `/api/slots` is unthrottled by default; add a Cloudflare WAF rate-limiting rule if you expect heavy traffic.
-- **Row retention:** Old completed/cancelled rows remain in D1 until pruned. You can periodically run a `wrangler d1 execute` cleanup query or add a cleanup step in `src/worker/scheduled.ts`.
+- **Row retention:** The 15-minute cron automatically deletes completed/declined/expired/cancelled bookings, unreferenced expired/revoked/used invite links, and `dev_outbox` rows older than 90 days (configurable via `schedule.retentionDays`, capped at 50 rows per table per run).

@@ -365,8 +365,8 @@ describe('createEvent (task 3)', () => {
     expect(await rejection(g.createEvent(ENV, BOOKING))).toBeInstanceOf(g.GoogleError);
   });
 
-  it('C5 an unknown call type (45) throws before any fetch', async () => {
-    await rejection(g.createEvent(ENV, { ...BOOKING, type: 45 }));
+  it('C5 an unknown call type (20) throws before any fetch', async () => {
+    await rejection(g.createEvent(ENV, { ...BOOKING, type: 20 }));
     expect(calls).toHaveLength(0);
   });
 });

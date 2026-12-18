@@ -14,3 +14,6 @@ TELEGRAM_WEBHOOK_SECRET=replace-me
 RESEND_API_KEY=replace-me
 TURNSTILE_SECRET=replace-me
 IP_SALT=replace-me
+# 32+ byte random string for deterministic HMAC-SHA256 Reschedule & Cancel links embedded in Calendar invites.
+# Generate with: openssl rand -base64 32
+MANAGE_TOKEN_SECRET=replace-me

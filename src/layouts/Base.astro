@@ -1,13 +1,13 @@
 ---
-// Shared page frame: typography, design tokens, and responsive header.
-// The booking page passes its mobile back control through the "back" slot.
+// Shared page frame: typography, design tokens, dynamic SVG favicon, responsive header, and ?embed=1 support.
 import { HOST } from '../data/meet';
 import '../styles/global.css';
 
 interface Props {
   title: string;
+  embeddable?: boolean;
 }
-const { title } = Astro.props;
+const { title, embeddable = false } = Astro.props;
 const hasBack = Astro.slots.has('back');
 ---
 
@@ -18,20 +18,47 @@ const hasBack = Astro.slots.has('back');
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <slot name="head" />
     <title>{title}</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Literata:opsz,wght@7..72,400;7..72,500;7..72,600&display=swap"
     />
   </head>
   <body>
+    {
+      embeddable && (
+        <script is:inline>
+          if (new URLSearchParams(location.search).get('embed') === '1') {
+            document.body.dataset.embed = '1';
+          }
+        </script>
+      )
+    }
     <header class:list={['site-header', { 'has-back': hasBack }]}>
       <slot name="back" />
-      <a class="brand" href={HOST.siteUrl}>
+      <a class="brand" href="/">
         <span class="monogram" aria-hidden="true">{HOST.monogram}</span>
         <span class="brand-name">{HOST.name}</span>
       </a>
       <a class="site-link" href={HOST.siteUrl}>{HOST.siteLabel}</a>
     </header>
     <slot />
+    {
+      embeddable && (
+        <script is:inline>
+          if (document.body.dataset.embed === '1') {
+            for (const a of document.querySelectorAll('a[href^="/"]')) {
+              try {
+                const url = new URL(a.getAttribute('href') || '', location.origin);
+                if (url.origin === location.origin && (url.pathname === '/' || url.pathname.startsWith('/book/') || url.pathname === '/done')) {
+                  url.searchParams.set('embed', '1');
+                  a.setAttribute('href', url.pathname + url.search + url.hash);
+                }
+              } catch {}
+            }
+          }
+        </script>
+      )
+    }
   </body>
 </html>

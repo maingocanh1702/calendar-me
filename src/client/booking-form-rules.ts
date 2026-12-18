@@ -1,13 +1,10 @@
-// Booking form rules in the browser (spec §4, §5.1; DD-11, DD-25; L8 READINESS I6–I9). routes/bookings.ts is the
-// authority: its limits, patterns and field messages are private there, so they are copied once below, and
-// test/ui-booking-form-rules.test.ts checks every client verdict against the Worker's own answer. The server answer
-// always decides; these checks only save a round trip.
-import { CALL_TYPES, DEFAULT_LANGUAGE, isCallLanguage } from '../data/meet';
+// Booking form rules in the browser. `routes/bookings.ts` is the server authority; these checks mirror
+// its limits and messages so guests get instant feedback without a round trip.
+import { CALL_LANGUAGES, DEFAULT_LANGUAGE, findCallType, isCallLanguage, MAX_EXTRA_GUESTS } from '../data/meet';
 import { replyWindowText } from '../data/reply-window';
 import { clean, countLinks } from '../worker/lib/security';
-import { city, isZone, whenLine } from './slot-time-formatting';
+import { canonicalZone, city, isIsoDate, isZone, pickZone, whenLine, type ClockFormat } from './slot-time-formatting';
 
-// Copied from routes/bookings.ts (authority): NAME_MAX … LINK_MAX, EMAIL_RE, LINK_RE and FIELD_MESSAGE.
 const NAME_MAX = 60;
 const EMAIL_MAX = 254;
 const TOPIC_MIN = 20;
@@ -24,19 +21,24 @@ export const FIELD_MESSAGE = {
   link: `Enter a link that starts with http:// or https://, up to ${LINK_MAX} characters.`,
 } as const;
 
+export const GUEST_ERROR_MESSAGE = {
+  invalid: FIELD_MESSAGE.email,
+  self_dup: 'That’s already your email address.',
+  dup: 'Duplicate guest email address.',
+  too_many: `Add at most ${MAX_EXTRA_GUESTS} extra guest emails.`,
+} as const;
+
 /** The fields that show their own inline message. */
 export type InlineField = keyof typeof FIELD_MESSAGE;
 export type FormValues = Record<InlineField, string>;
 
-/** The API's bad_request and server message: shown when an answer has no message or none arrives. */
 export const SOMETHING_WRONG = 'Something went wrong. Please try again.';
-/** spec §4 */
 export const SLOT_TAKEN = 'That time was just taken.';
 
 const topicText = (topic: string) => clean(topic).replace(/\n{3,}/g, '\n\n').trim();
 const thousands = (n: number) => n.toLocaleString('en-US');
 
-/** Messages of the failing fields, each judged as readFields judges it (same cleaning and limits). */
+/** Messages of the failing fields, each judged as readFields judges it. */
 export function fieldErrors(v: FormValues): Partial<FormValues> {
   const name = clean(v.name).replace(/\s+/g, ' ').trim();
   const email = clean(v.email).trim();
@@ -53,8 +55,32 @@ export function fieldErrors(v: FormValues): Partial<FormValues> {
   return errors;
 }
 
-/** '130 / 1,000' (design 03): counts what the topic check counts. */
+/** '130 / 1,000': counts what the topic check counts. */
 export const topicCounter = (topic: string) => `${thousands(topicText(topic).length)} / ${thousands(TOPIC_MAX)}`;
+
+/** Cleans and trims optional extra guest inputs, dropping blank rows before submitting. */
+export function normalizeExtraGuests(guests: readonly string[]): string[] {
+  return guests.map((g) => clean(g).trim()).filter(Boolean);
+}
+
+/** Per-row inline validation for optional extra guest inputs. */
+export function guestErrors(guests: readonly string[], primaryEmail: string): Array<string | null> {
+  const primaryLower = clean(primaryEmail).trim().toLowerCase();
+  const seen = new Set<string>();
+  let nonBlankCount = 0;
+  return guests.map((raw) => {
+    const email = clean(raw).trim();
+    if (!email) return null;
+    nonBlankCount += 1;
+    if (nonBlankCount > MAX_EXTRA_GUESTS) return GUEST_ERROR_MESSAGE.too_many;
+    if (email.length > EMAIL_MAX || !EMAIL_RE.test(email)) return GUEST_ERROR_MESSAGE.invalid;
+    const lower = email.toLowerCase();
+    if (primaryLower && lower === primaryLower) return GUEST_ERROR_MESSAGE.self_dup;
+    if (seen.has(lower)) return GUEST_ERROR_MESSAGE.dup;
+    seen.add(lower);
+    return null;
+  });
+}
 
 export type BookingInput = FormValues & {
   type: number;
@@ -64,68 +90,116 @@ export type BookingInput = FormValues & {
   website: string;
   elapsed: number;
   token: string;
+  guests?: readonly string[];
+  inviteCode?: string;
 };
 
-/** POST /api/bookings body, as readFields reads it (spec §5.1). */
+/** Minimum form fill time enforced by routes/bookings.ts. */
+export const MIN_FILL_MS = 2000;
+
+/** Remaining ms to wait before posting so fast prefilled submits satisfy MIN_FILL_MS. */
+export function minFillRemainingMs(elapsedMs: number): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return MIN_FILL_MS;
+  return Math.max(0, Math.ceil(MIN_FILL_MS - elapsedMs));
+}
+
+/** POST /api/bookings body, as readFields reads it. */
 export function bookingBody(i: BookingInput) {
+  const guests = i.guests ? normalizeExtraGuests(i.guests) : [];
+  const inviteCode = i.inviteCode?.trim();
   return {
-    type: i.type, // the number 30 or 60, never a string
-    start: i.start, // the API's slot string, unchanged
+    type: i.type,
+    start: i.start,
     name: i.name,
     email: i.email,
     language: isCallLanguage(i.language) ? i.language : DEFAULT_LANGUAGE,
     topic: i.topic,
     link: i.link.trim(),
     tz: i.tz,
-    token: i.token, // Turnstile token, or '' when none came
-    website: i.website, // honeypot
-    elapsed: Math.round(i.elapsed), // ms since step 2 was first shown
+    ...(guests.length ? { guests } : {}),
+    ...(inviteCode ? { inviteCode } : {}),
+    token: i.token,
+    website: i.website,
+    elapsed: Math.round(i.elapsed),
   };
 }
 
-/** An answer of POST /api/bookings or GET/POST /api/cancel, or null when none arrived (network failure). */
 export type Answer = { status: number; data: unknown } | null;
 export type Outcome =
   | { kind: 'done' }
-  | { kind: 'field'; field: InlineField; message: string }
+  | { kind: 'field'; field: InlineField | 'guests'; message: string }
   | { kind: 'slot_taken'; message: string }
+  | { kind: 'link_inactive'; message: string }
   | { kind: 'form'; message: string };
 
-/** What the form does with an answer (I8). Every outcome but done also resets Turnstile (book-details-step.ts). */
+const LINK_INACTIVE_ERRORS = new Set(['link_invalid', 'link_revoked', 'link_expired', 'link_used']);
+
 export function outcomeFor(answer: Answer): Outcome {
   if (answer?.status === 201) return { kind: 'done' };
   const data = (answer?.data ?? {}) as { error?: unknown; field?: unknown; message?: unknown };
   const message = typeof data.message === 'string' && data.message ? data.message : SOMETHING_WRONG;
   if (answer?.status === 409 && data.error === 'slot_taken') return { kind: 'slot_taken', message: SLOT_TAKEN };
+  if (typeof data.error === 'string' && LINK_INACTIVE_ERRORS.has(data.error)) {
+    return { kind: 'link_inactive', message };
+  }
   const field = data.field;
-  if (answer?.status === 400 && data.error === 'field' && typeof field === 'string' && Object.hasOwn(FIELD_MESSAGE, field)) {
-    return { kind: 'field', field: field as InlineField, message };
+  if (
+    answer?.status === 400 &&
+    data.error === 'field' &&
+    typeof field === 'string' &&
+    (Object.hasOwn(FIELD_MESSAGE, field) || field === 'guests')
+  ) {
+    return { kind: 'field', field: field as InlineField | 'guests', message };
   }
   return { kind: 'form', message };
 }
 
 /** sessionStorage key of the /done summary, written after a 201. */
 export const DONE_KEY = 'meets.done';
-/** `replyMinutes`: the 201 answer's reply window (DD-31); summaries stored before it have none. */
-export type DoneSummary = { name: string; email: string; type: number; start: string; end: string; tz: string; replyMinutes?: number };
+export type DoneSummary = {
+  name: string;
+  email: string;
+  type: number;
+  start: string;
+  end: string;
+  tz: string;
+  replyMinutes?: number;
+  status?: 'confirmed';
+  callLabel?: string;
+};
 export type DoneView = { thanks: string; call: string | null; when: string | null; zone: string | null; now: string };
 
-/** A reply window that /done can state: whole minutes above 0, as the 201 answer sends them (DD-31). */
 const isReplyMinutes = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
-/** The summary book-details-step.ts stores after a 201: what was sent, name and email trimmed, and the answer's
- * replyMinutes when it is usable; without one, /done keeps the 24 hours text. */
-export function doneSummary(sent: Omit<DoneSummary, 'replyMinutes'>, answer: Answer): DoneSummary {
-  const { replyMinutes } = (answer?.data ?? {}) as { replyMinutes?: unknown };
-  const summary = { name: sent.name.trim(), email: sent.email.trim(), type: sent.type, start: sent.start, end: sent.end, tz: sent.tz };
+const CALL_LABEL_MAX = 80;
+const cleanCallLabel = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = clean(raw).replace(/\s+/g, ' ').trim();
+  return v && v.length <= CALL_LABEL_MAX ? v : undefined;
+};
+
+export function doneSummary(
+  sent: Omit<DoneSummary, 'replyMinutes' | 'status'>,
+  answer: Answer,
+): DoneSummary {
+  const { replyMinutes, status } = (answer?.data ?? {}) as { replyMinutes?: unknown; status?: unknown };
+  const label = cleanCallLabel(sent.callLabel);
+  const summary: DoneSummary = {
+    name: sent.name.trim(),
+    email: sent.email.trim(),
+    type: sent.type,
+    start: sent.start,
+    end: sent.end,
+    tz: sent.tz,
+    ...(label ? { callLabel: label } : {}),
+  };
+  if (status === 'confirmed') return { ...summary, status: 'confirmed' };
   return isReplyMinutes(replyMinutes) ? { ...summary, replyMinutes } : summary;
 }
 
 const isTime = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
-/** 'Deep dive · 60 min' (designs 04, 07). */
-const callLine = (call: (typeof CALL_TYPES)[number]) => `${call.name} · ${call.minutes} min`;
+const callLine = (call: { name: string; minutes: number }) => `${call.name} · ${call.minutes} min`;
 
-/** The stored summary when it is complete and well-formed, else null (then /done stays neutral). */
 export function parseDoneSummary(raw: string | null): DoneSummary | null {
   let value: unknown;
   try {
@@ -134,55 +208,244 @@ export function parseDoneSummary(raw: string | null): DoneSummary | null {
     return null;
   }
   if (!value || typeof value !== 'object') return null;
-  const { name, email, type, start, end, tz, replyMinutes } = value as Record<string, unknown>;
+  const { name, email, type, start, end, tz, replyMinutes, status, callLabel } = value as Record<string, unknown>;
   if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim()) return null;
-  const call = CALL_TYPES.find((c) => c.minutes === type);
+  const call = typeof type === 'number' ? findCallType(type) : undefined;
   if (!call || !isTime(start) || !isTime(end) || !isZone(tz)) return null;
-  // A replyMinutes that is not usable is dropped: the page then keeps the 24 hours text.
-  return { name, email, type: call.minutes, start, end, tz, ...(isReplyMinutes(replyMinutes) ? { replyMinutes } : {}) };
+  const label = cleanCallLabel(callLabel);
+  return {
+    name,
+    email,
+    type: call.minutes,
+    start,
+    end,
+    tz: canonicalZone(tz),
+    ...(isReplyMinutes(replyMinutes) ? { replyMinutes } : {}),
+    ...(status === 'confirmed' ? { status: 'confirmed' as const } : {}),
+    ...(label ? { callLabel: label } : {}),
+  };
 }
 
-// Design 04. A summary with the 201 answer's replyMinutes states that window instead of 24 hours (DD-31).
 const LATER = 'I’ll look at your request and reply within 24 hours. Until then the time is held for you.';
 const later = (s: DoneSummary) => (s.replyMinutes === undefined ? LATER : LATER.replace('24 hours', replyWindowText(s.replyMinutes)));
 
-/** /done texts (design 04). Guest strings pass through as they are: the page sets them as text, never as markup. */
-export function doneView(s: DoneSummary | null): DoneView {
+export function doneView(s: DoneSummary | null, fmt: ClockFormat = '12h'): DoneView {
   if (!s) return { thanks: `Thanks. ${LATER}`, call: null, when: null, zone: null, now: 'A copy of this request is on its way to your email.' };
-  const call = CALL_TYPES.find((c) => c.minutes === s.type);
+  const call = findCallType(s.type);
+  const zone = canonicalZone(s.tz);
+  const firstName = s.name.trim().split(/\s+/)[0];
+  const callText = call ? callLine({ name: s.callLabel || call.name, minutes: call.minutes }) : null;
+  if (s.status === 'confirmed') {
+    return {
+      thanks: `Thanks, ${firstName}. Your call is confirmed — a Google Calendar invite with the Meet link is on its way.`,
+      call: callText,
+      when: whenLine(Date.parse(s.start), Date.parse(s.end), zone, fmt),
+      zone,
+      now: `A Google Calendar invite with the Meet link has been sent to ${s.email}.`,
+    };
+  }
   return {
-    thanks: `Thanks, ${s.name.trim().split(/\s+/)[0]}. ${later(s)}`, // first word of the name (owner item, copy.md)
-    call: call ? callLine(call) : null,
-    when: whenLine(Date.parse(s.start), Date.parse(s.end), s.tz),
-    zone: s.tz,
+    thanks: `Thanks, ${firstName}. ${later(s)}`,
+    call: callText,
+    when: whenLine(Date.parse(s.start), Date.parse(s.end), zone, fmt),
+    zone,
     now: `A copy of this request is on its way to ${s.email}.`,
   };
 }
 
-// /cancel (design 07; L8 READINESS run 2, I17, I19): routes/cancel.ts is the authority; these tables map its answers.
-/** What /cancel shows for the GET /api/cancel answer. */
+/** localStorage key for returning-guest autofill (never stores topic). */
+export const GUEST_KEY = 'meets.guest';
+export type FormPrefill = { name?: string; email?: string; language?: string; topic?: string; link?: string };
+export type SavedGuest = { name?: string; email?: string; language?: string; link?: string };
+export type BookQuery = { date: string | null; tz: string | null; slot: string | null; prefill: FormPrefill };
+
+const parseLanguage = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = raw.trim().toLowerCase();
+  const match = CALL_LANGUAGES.find((lang) => lang.code.toLowerCase() === v);
+  return match?.code;
+};
+
+const cleanName = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = clean(raw).replace(/\s+/g, ' ').trim().slice(0, NAME_MAX);
+  return v || undefined;
+};
+
+const cleanEmail = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = clean(raw).trim().slice(0, EMAIL_MAX);
+  return v || undefined;
+};
+
+const cleanTopic = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = topicText(raw).slice(0, TOPIC_MAX);
+  return v || undefined;
+};
+
+const cleanLink = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const v = clean(raw).trim().slice(0, LINK_MAX);
+  return v || undefined;
+};
+
+/** Parses URL query parameters for /book/[type] (`?date=&tz=&slot=&name=&email=&lang=&topic=&link=`). */
+export function parseBookQuery(search: string): BookQuery {
+  const params = new URLSearchParams(search);
+  const rawDate = params.get('date')?.trim() ?? '';
+  const rawTz = params.get('tz')?.trim() ?? '';
+  const normalizedTz = rawTz ? canonicalZone(rawTz) : '';
+  const rawSlot = params.get('slot')?.trim() ?? '';
+  const prefill: FormPrefill = {};
+  const name = cleanName(params.get('name'));
+  const email = cleanEmail(params.get('email'));
+  const language = parseLanguage(params.get('lang'));
+  const topic = cleanTopic(params.get('topic'));
+  const link = cleanLink(params.get('link'));
+  if (name) prefill.name = name;
+  if (email) prefill.email = email;
+  if (language) prefill.language = language;
+  if (topic) prefill.topic = topic;
+  if (link) prefill.link = link;
+  return {
+    date: isIsoDate(rawDate) ? rawDate : null,
+    tz: normalizedTz && isZone(normalizedTz) ? normalizedTz : null,
+    slot: rawSlot && isTime(rawSlot) ? rawSlot : null,
+    prefill,
+  };
+}
+
+/** Builds the returning-guest record stored in localStorage after a 201 (never stores topic). */
+export function buildSavedGuest(input: { name: string; email: string; language: string; link: string }): SavedGuest {
+  const saved: SavedGuest = {};
+  const name = cleanName(input.name);
+  const email = cleanEmail(input.email);
+  const language = parseLanguage(input.language) ?? DEFAULT_LANGUAGE;
+  const link = cleanLink(input.link);
+  if (name) saved.name = name;
+  if (email) saved.email = email;
+  saved.language = language;
+  if (link) saved.link = link;
+  return saved;
+}
+
+/** Parses a meets.guest JSON string; drops unknown fields (including topic) and returns null when empty. */
+export function parseSavedGuest(raw: string | null): SavedGuest | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw ?? '');
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const obj = value as Record<string, unknown>;
+  const saved: SavedGuest = {};
+  const name = cleanName(obj.name);
+  const email = cleanEmail(obj.email);
+  const language = parseLanguage(obj.language);
+  const link = cleanLink(obj.link);
+  if (name) saved.name = name;
+  if (email) saved.email = email;
+  if (language) saved.language = language;
+  if (link) saved.link = link;
+  return Object.keys(saved).length ? saved : null;
+}
+
+/** Merges URL prefill with saved localStorage guest data: URL always wins, topic never comes from storage. */
+export function mergePrefill(
+  urlPrefill: FormPrefill,
+  saved: SavedGuest | null,
+): { values: FormPrefill; usedStorage: boolean; storageFields: Array<keyof SavedGuest> } {
+  const values: FormPrefill = {};
+  const storageFields: Array<keyof SavedGuest> = [];
+  const pick = <K extends keyof SavedGuest>(key: K) => {
+    if (urlPrefill[key] !== undefined) {
+      values[key] = urlPrefill[key] as SavedGuest[K];
+    } else if (saved?.[key] !== undefined) {
+      if (key === 'language' && saved.language === DEFAULT_LANGUAGE) return;
+      values[key] = saved[key];
+      storageFields.push(key);
+    }
+  };
+  pick('name');
+  pick('email');
+  pick('language');
+  pick('link');
+  if (urlPrefill.topic !== undefined) values.topic = urlPrefill.topic;
+  return { values, usedStorage: storageFields.length > 0, storageFields };
+}
+
+/** Plans which prefill/autofill values to write into the DOM without overwriting existing user input. */
+export function planPrefillApplication(
+  merged: { values: FormPrefill; storageFields: ReadonlyArray<keyof SavedGuest> },
+  existing: { name: string; email: string; language: string; topic: string; link: string },
+): { write: FormPrefill; appliedStorageFields: Array<keyof SavedGuest> } {
+  const fromStorage = new Set(merged.storageFields);
+  const write: FormPrefill = {};
+  const appliedStorageFields: Array<keyof SavedGuest> = [];
+
+  for (const field of ['name', 'email', 'link'] as const) {
+    const next = merged.values[field];
+    if (next && !existing[field]) {
+      write[field] = next;
+      if (fromStorage.has(field)) appliedStorageFields.push(field);
+    }
+  }
+  if (merged.values.topic && !existing.topic) {
+    write.topic = merged.values.topic;
+  }
+  if (merged.values.language && existing.language === DEFAULT_LANGUAGE && merged.values.language !== DEFAULT_LANGUAGE) {
+    write.language = merged.values.language;
+    if (fromStorage.has('language')) appliedStorageFields.push('language');
+  }
+  return { write, appliedStorageFields };
+}
+
+export function readSavedGuest(): SavedGuest | null {
+  try {
+    return parseSavedGuest(localStorage.getItem(GUEST_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function writeSavedGuest(guest: SavedGuest): void {
+  try {
+    localStorage.setItem(GUEST_KEY, JSON.stringify(guest));
+  } catch {
+    // storage unavailable or blocked
+  }
+}
+
+export function clearSavedGuest(): void {
+  try {
+    localStorage.removeItem(GUEST_KEY);
+  } catch {
+    // storage unavailable or blocked
+  }
+}
+
 export type CancelView =
   | { kind: 'asking'; call: string; when: string }
   | { kind: 'already' | 'declined' | 'expired' | 'invalid' | 'failed' };
-/** What "Cancel the call" does with the POST /api/cancel answer: show a view, or stay on asking with an alert. */
 export type CancelOutcome =
   | { kind: 'cancelled' | 'declined' | 'expired' | 'invalid' }
   | { kind: 'retry' | 'error'; message: string };
 
-/** GET answer → view. A 200 counts only as the full contract (a known status, a CALL_TYPES number, two times). */
-export function cancelView(answer: Answer, tz: string): CancelView {
+export function cancelView(answer: Answer, tz: string, fmt: ClockFormat = '12h'): CancelView {
   if (answer?.status === 404) return { kind: 'invalid' };
   const { status, type, start, end } = (answer?.data ?? {}) as Record<string, unknown>;
-  const call = CALL_TYPES.find((c) => c.minutes === type);
+  const call = typeof type === 'number' ? findCallType(type) : undefined;
   if (answer?.status !== 200 || !call || !isTime(start) || !isTime(end)) return { kind: 'failed' };
   if (status === 'pending' || status === 'confirmed') {
-    return { kind: 'asking', call: callLine(call), when: `${whenLine(Date.parse(start), Date.parse(end), tz)} ${city(tz)}` };
+    const zone = pickZone(tz);
+    return { kind: 'asking', call: callLine(call), when: `${whenLine(Date.parse(start), Date.parse(end), zone, fmt)} ${city(zone)}` };
   }
   if (status === 'cancelled') return { kind: 'already' };
   return status === 'declined' || status === 'expired' ? { kind: status } : { kind: 'failed' };
 }
 
-/** POST answer → outcome. 409 pending|confirmed: an owner decision held the row, nothing changed, so ask for a retry. */
 export function cancelOutcome(answer: Answer): CancelOutcome {
   const { status, message } = (answer?.data ?? {}) as Record<string, unknown>;
   if (answer?.status === 200 && status === 'cancelled') return { kind: 'cancelled' };
@@ -194,5 +457,4 @@ export function cancelOutcome(answer: Answer): CancelOutcome {
   return { kind: 'error', message: typeof message === 'string' && message ? message : SOMETHING_WRONG };
 }
 
-/** POST /api/cancel body: the note as typed (the API cleans and trims it). */
 export const cancelBody = (id: string, token: string, note: string) => ({ id, token, note });

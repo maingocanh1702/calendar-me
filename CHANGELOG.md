@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.0.0] - 2026-12-18
+
+### Added
+
+- **Guest Booking UX & Timezone Polish:**
+  - Searchable IANA timezone combobox (`src/client/tz-picker.ts`) with legacy alias canonicalization (`Asia/Saigon` → `Asia/Ho_Chi_Minh`, `Asia/Calcutta` → `Asia/Kolkata`, `Europe/Kiev` → `Europe/Kyiv`, etc.), live clock previews, and mobile bottom-sheet layout.
+  - Persistent `12h` / `24h` clock toggle (`localStorage` key `meets.clock`) synced across `/book/[type]`, `/done`, `/reschedule`, `/cancel`, and `/invite`.
+  - DST-aware `isSameOffsetAsHost()` hides redundant host-time labels when guest and host share the same offset at the slot instant.
+  - URL query prefill (`?date=&tz=&slot=&name=&email=&lang=&topic=&link=`) with automatic PII scrubbing via `history.replaceState`, plus returning-guest `localStorage` autofill (`meets.guest`, never storing `topic`) with a "Not you? Clear" reset link.
+  - Inline SVG monogram favicon (`public/favicon.svg`), clickable brand home link, skeleton loading placeholders, topic character counter, and compact Step 2 card.
+- **Telegram Host Controls & Diagnostics:**
+  - Full 13-command Telegram ops console: `/status`, `/notice`, `/cap` (`1–6`/day inline menu or direct arg), `/pause [reason]` & `/resume` (with guest-facing pause banner), `/off YYYY-MM-DD`, `/hours YYYY-MM-DD HH:MM-HH:MM[,...]` (split windows), `/clear YYYY-MM-DD`, `/troubleshoot [date] [mins]`, `/slots [mins] [days]`, `/link`, `/links`, and `/help`.
+  - Slot diagnostics engine (`explainDaySlots()`) reporting exact blocking reasons (`PAUSED`, `DAY_OFF`, `OUTSIDE_HOURS`, `HORIZON`, `MIN_NOTICE`, `DAILY_CAP`, `CALENDAR_BUSY`, `PENDING_HOLD`, `CALENDAR_BUFFER`, `PENDING_BUFFER`, `FREE`) in deterministic priority order.
+- **Direct Self-Service Reschedule & Calendar Manage Links:**
+  - Dedicated `/reschedule` page and `GET`/`POST /api/reschedule` + `GET /api/reschedule/slots` endpoints supporting both pending and confirmed bookings (up to 2 reschedules per booking).
+  - Confirmed reschedules update Google Calendar in-place via `PATCH ?sendUpdates=all` (preserving the existing Google Meet link), with atomic D1 checks and rollback compensation on race/failure.
+  - Deterministic HMAC-SHA256 manage tokens (`MANAGE_TOKEN_SECRET`) allow embedding Reschedule & Cancel links directly in Google Calendar event descriptions without storing raw tokens in D1, while remaining backward-compatible with pre-v2 random cancel tokens.
+- **Pre-Call Briefs, Extra Guests, Tentative `.ics` & 90-Day Retention:**
+  - 15-minute cron sends a plain-text Telegram pre-call brief 20–35 minutes before confirmed calls (with Join Google Meet + Open Google Calendar buttons), claimed atomically via `host_reminded_at` and reset on reschedule.
+  - Optional `+ Add guest email` inputs (up to 2 extra guests) on the booking form, validated on client and server, shown in Telegram cards, and added as Google Calendar event attendees.
+  - Client-side RFC 5545 tentative `.ics` hold download (`src/client/ics.ts`) and one-click **Copy details** on `/done`.
+  - Automatic 90-day retention cleanup in the 15-minute cron pruning old terminal/completed bookings, unreferenced expired/revoked/used invite links, and `dev_outbox` rows (capped at 50 rows per table per run).
+- **Single-Use / VIP Invite Links & Compact Iframe Embed:**
+  - `/link <15|30|45|60> [vip]` and `/links` (with inline **Revoke**) mint and manage single-use 14-day `/invite?code=...` links supporting `15`- and `45`-minute invite-only call durations.
+  - Atomic `db.batch` invite consumption (`insertIfFreeWithInvite`) prevents double-use under concurrency without burning links on slot/Google errors.
+  - VIP links auto-approve immediately and bypass minimum booking notice, with automatic fallback to manual review if Google Calendar is temporarily unavailable.
+  - `?embed=1` compact iframe mode on `/`, `/book/[type]`, and `/done`, protected by explicit non-wildcard `Content-Security-Policy: frame-ancestors` in both Worker responses (`src/config.ts:embedAllowedOrigins`) and `public/_headers`, with `frame-ancestors 'none'` enforced on `/cancel`, `/reschedule`, and `/invite`.
+
+### Migrations
+
+- `migrations/0003_host_controls.sql` — adds `date_overrides` table for `/off` and `/hours`.
+- `migrations/0004_reschedule.sql` — adds `reschedule_count` and `rescheduled_at` columns to `bookings`.
+- `migrations/0005_brief_and_guests.sql` — adds `host_reminded_at`, `extra_guests_json`, and cron indexes to `bookings`.
+- `migrations/0006_invite_links.sql` — adds `invite_links` table and `bookings.invite_link_id` foreign key.
+
 ## [v1.0.0] - 2026-12-18
 
 ### Added

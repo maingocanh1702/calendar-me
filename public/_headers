@@ -1,0 +1,26 @@
+/*
+  Content-Security-Policy: frame-ancestors 'self' https://example.com
+
+/cancel
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'
+
+/cancel/*
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'
+
+/reschedule
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'
+
+/reschedule/*
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'
+
+/invite
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'
+
+/invite/*
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'none'

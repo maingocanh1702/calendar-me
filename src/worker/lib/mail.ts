@@ -2,7 +2,7 @@
 // Writes nothing to the console; choosing this or mail.fake.ts (isDev) is the caller's job.
 import type { Env } from './env';
 
-export { declinedEmail, expiredEmail, receivedEmail } from './emails/guest-email-templates';
+export { declinedEmail, expiredEmail, receivedEmail, rescheduledEmail } from './emails/guest-email-templates';
 
 export interface MailMessage {
   to: string;
