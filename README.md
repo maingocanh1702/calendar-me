@@ -40,6 +40,39 @@ A fast, approval-first, self-hosted Calendly alternative running on a **single C
 
 ---
 
+## Cost Estimate
+
+For personal and indie booking volume, the entire stack runs for **$0/month** on permanent free tiers (no credit card required for `*.workers.dev`, or ~$10–$15/year if you bring your own domain):
+
+### Self-Hosting Infrastructure Breakdown
+
+| Component | Service | Plan | Included Free Quota | Typical Personal Usage | Cost |
+|---|---|---|---|---|---|
+| Compute, Static Site & Cron | **Cloudflare Workers** (Assets + Cron) | Free | 100,000 req/day, 10 ms CPU/req | ~100–500 req/day (incl. 96 cron runs/day) | **$0/mo** |
+| Database | **Cloudflare D1** (SQLite) | Free | 5M reads/day, 100k writes/day, 500 MB/DB | <5,000 reads & <500 writes/day (auto-pruned at 90d) | **$0/mo** |
+| Spam Protection | **Cloudflare Turnstile** | Free | Unlimited verifications, up to 20 widgets | Every booking submission | **$0/mo** |
+| Calendar & Video | **Google Calendar API** + Google Meet | Free | Standard OAuth quota (no Workspace needed) | `freeBusy`, `events.insert` / `patch` / `delete` | **$0/mo** |
+| Transactional Email | **Resend** | Free | 3,000 emails/mo (100/day), up to 3 domains | 1–2 emails per pending booking | **$0/mo** |
+| Host Ops & Briefs | **Telegram Bot API** | Free | Unlimited bot messages & webhooks | Approval cards, 13 commands & pre-call briefs | **$0/mo** |
+| Custom Domain *(optional)* | Any registrar (e.g. Cloudflare Registrar) | At-cost | `book.yourdomain.com` + `hi@yourdomain.com` | Optional (`*.workers.dev` is free) | **~$10–$15/yr** |
+| **Total** | | | | | **$0/mo** *(~$1/mo w/ domain)* |
+
+### Compared to Hosted Alternatives (1 Host)
+
+| Option | Monthly | Annual | What You Get / Avoid |
+|---|---|---|---|
+| **Calendly Alternative (this repo)** | **$0** | **$0** *(~$10–$15/yr w/ domain)* | Multiple call types, multi-calendar sync, custom-domain invites (no Google Workspace), Telegram approval & ops, direct reschedule, single-use/VIP links, iframe embed, zero vendor branding |
+| **Calendly Standard** | $10–$12/mo | **$120–$144/yr** | Required for multiple event types, multiple calendars, removing Calendly branding, and reminders |
+| **Calendly Teams** | $16–$20/mo | **$192–$240/yr** | Per seat |
+| **+ Google Workspace Starter** *(if desired)* | +$7–$8.40/mo | **+$84–$101/yr** | Avoided with [Option B in SETUP.md](./SETUP.md#4-google-calendar-setup-gmail-or-custom-domain) (free custom-domain Google Account + Gmail busy sync) |
+
+**If you ever outgrow the free tiers:**
+- **Traffic >100k Worker req/day or >5M D1 reads/day:** Cloudflare Workers Paid is **$5/month** (includes 10M requests/mo, 25B D1 reads/mo, and 50M D1 writes/mo).
+- **Email >100/day or >3,000/month:** Resend Pro is **$20/month** (50,000 emails/month).
+- *Provider pricing and free-tier quotas reflect published plans as of 2026 and are subject to change.*
+
+---
+
 ## Architecture
 
 ```mermaid
