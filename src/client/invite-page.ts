@@ -91,7 +91,10 @@ export async function initInvitePage() {
   const invalidReason = $('invite-invalid-reason');
   const bookRoot = $('book');
 
+  let closeTimeSheets = () => {};
+
   function showInvalid(reason: string, heading = 'This personal link is no longer active') {
+    closeTimeSheets();
     loadingEl.hidden = true;
     bookRoot.hidden = true;
     delete document.body.dataset.step;
@@ -170,6 +173,7 @@ export async function initInvitePage() {
   }
 
   function setStep(step: 'time' | 'details', focusHeading = true) {
+    if (step !== 'time') closeTimeSheets();
     document.body.dataset.step = step;
     document.title = step === 'details' ? 'Your details' : `${meta!.label} · Pick a time`;
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -231,6 +235,7 @@ export async function initInvitePage() {
       },
     },
   );
+  closeTimeSheets = () => time.closeSheets();
 
   for (const button of Array.from(document.querySelectorAll('[data-change-time]'))) {
     button.addEventListener('click', () => {
@@ -244,6 +249,7 @@ export async function initInvitePage() {
   }
 
   window.addEventListener('popstate', (event) => {
+    time.closeSheets();
     if (bookRoot.hidden) return;
     if (pendingTakenNotice !== null) {
       const notice = pendingTakenNotice;

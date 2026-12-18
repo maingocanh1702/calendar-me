@@ -1,6 +1,6 @@
 {
   "name": "calendly-alternative",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Free, self-hosted Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram approval, and Resend email.",
   "license": "MIT",
   "type": "module",

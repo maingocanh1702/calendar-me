@@ -1,6 +1,7 @@
 // /reschedule?id=&token=: guest self-service reschedule page.
-// Reuses timezone combobox and 12h/24h toggle; fetches booking details from GET /api/reschedule
-// and booking-excluded slots from GET /api/reschedule/slots; confirms move via POST /api/reschedule.
+// Reuses the shared date picker, searchable timezone combobox, and 12h/24h toggle; fetches booking
+// details from GET /api/reschedule and booking-excluded slots from GET /api/reschedule/slots;
+// confirms move via POST /api/reschedule. Every dynamic string is written via textContent only.
 import {
   DEFAULT_NOTICE_HOURS,
   findCallType,
@@ -15,30 +16,35 @@ import {
 } from '../data/meet';
 import { noticeText, noticeTextFromSlots, replyWindowText } from '../data/reply-window';
 import { clean } from '../worker/lib/security';
-import { parsePauseState, type PauseState } from './book-time-step';
-import { SOMETHING_WRONG, type Answer } from './booking-form-rules';
 import {
-  addMonth,
+  barJumpLabel,
+  parsePauseState,
+  selectRevealTarget,
+  shouldPreventFocusScroll,
+  slotRevealScrollDelta,
+  type PauseState,
+  type RevealTrigger,
+} from './book-time-step';
+import { SOMETHING_WRONG, type Answer } from './booking-form-rules';
+import { initDatePicker } from './date-picker';
+import {
   byGuestDate,
   clock,
   gmtLabel,
   guestDate,
-  horizonMonths,
   isSameOffsetAsHost,
   longDate,
-  monthGrid,
-  monthTitle,
   parseSlots,
   pickZone,
   readClockFormat,
+  shortDate,
   timeRange,
   whenLine,
   writeClockFormat,
-  type Cell,
   type ClockFormat,
   type Slot,
 } from './slot-time-formatting';
-import { initTzPicker } from './tz-picker';
+import { chipLabelForDay, initTzPicker } from './tz-picker';
 
 export type RescheduleBlockReason = 'past' | 'too_close' | 'limit_reached';
 export type RescheduleBookingInfo = {
@@ -197,6 +203,69 @@ export function rescheduleSlotsQuery(id: string, token: string, nowMs: number): 
   return new URLSearchParams({ id, token, from: host(nowMs), to: host(nowMs + HORIZON_MS) }).toString();
 }
 
+export const CONFIRM_IO_THRESHOLD = 0.5;
+
+/** True only when the Confirm button meets the visibility threshold (not merely grazing the viewport edge). */
+export function isConfirmIntersecting(
+  entry: { isIntersecting: boolean; intersectionRatio: number },
+  threshold = CONFIRM_IO_THRESHOLD,
+): boolean {
+  return entry.isIntersecting && entry.intersectionRatio >= threshold;
+}
+
+export type RescheduleBarState = {
+  hasSlot: boolean;
+  tucked: boolean;
+  buttonDisabled: boolean;
+};
+
+/**
+ * Pure state for the mobile sticky New time bar.
+ * Keeps `hasSlot` true during submit so the bar stays in layout flow (tucked + inert)
+ * instead of toggling `display: none` and shifting scroll position on submit or error retry.
+ */
+export function rescheduleBarState(args: {
+  hasPicked: boolean;
+  view: string;
+  isSubmitting: boolean;
+  confirmInView: boolean;
+}): RescheduleBarState {
+  const hasSlot = args.hasPicked && args.view === 'ready';
+  const tucked = hasSlot && (args.confirmInView || args.isSubmitting);
+  return {
+    hasSlot,
+    tucked,
+    buttonDisabled: !hasSlot || args.isSubmitting,
+  };
+}
+
+/**
+ * Formats a reschedule slot range and timezone label for the Review bar and mobile Confirm summary.
+ * When a slot spans a DST transition (different GMT offsets at start and end), both endpoint offsets
+ * are included so fall-back and spring-forward ranges stay unambiguous.
+ */
+export function rescheduleSlotDisplay(
+  startMs: number,
+  endMs: number,
+  tz: string,
+  fmt: ClockFormat = '12h',
+): { when: string; zoneLine: string } {
+  const zone = pickZone(tz);
+  const startGmt = gmtLabel(zone, startMs);
+  const endGmt = gmtLabel(zone, endMs);
+  if (startGmt === endGmt) {
+    return {
+      when: whenLine(startMs, endMs, zone, fmt),
+      zoneLine: `${zone} (${startGmt})`,
+    };
+  }
+  const date = shortDate(guestDate(startMs, zone));
+  return {
+    when: `${date} · ${clock(startMs, zone, fmt)} ${startGmt}–${clock(endMs, zone, fmt)} ${endGmt}`,
+    zoneLine: `${zone} (${startGmt} → ${endGmt})`,
+  };
+}
+
 const $ = <T = HTMLElement>(id: string) => document.getElementById(id) as unknown as T;
 const span = (className: string, text: string) => Object.assign(document.createElement('span'), { className, textContent: text });
 const EMPTY_DAYS: ReadonlySet<string> = new Set();
@@ -209,12 +278,6 @@ async function ask(url: string, init?: RequestInit): Promise<Answer> {
   } catch {
     return null;
   }
-}
-
-function showView(view: string, focus = false) {
-  const blocks = Array.from(document.querySelectorAll<HTMLElement>('[data-view]'));
-  for (const block of blocks) block.hidden = block.dataset.view !== view;
-  if (focus) blocks.find((b) => b.dataset.view === view)?.querySelector('h1')?.focus();
 }
 
 export function initReschedulePage() {
@@ -232,23 +295,33 @@ export function initReschedulePage() {
   const nextWhenEl = $('next-when');
   const nextZoneEl = $('next-zone');
   const nextHostEl = $('next-host');
-  const remainingEl = $('reschedule-remaining');
-  const cancelLink = $<HTMLAnchorElement>('reschedule-cancel-href');
-  cancelLink.href = cancelHref;
+  const remainingEls = Array.from(document.querySelectorAll<HTMLElement>('[data-remaining]'));
+  const cancelLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('[data-cancel-href]'));
+  for (const link of cancelLinks) link.href = cancelHref;
 
-  const grid = $('cal-days');
-  const monthTitleEl = $('month-title');
-  const prevBtn = $<HTMLButtonElement>('prev-month');
-  const nextBtn = $<HTMLButtonElement>('next-month');
   const dayTitle = $('day-title');
   const daySub = $('day-sub');
   const timesCol = $('times-col');
   const times = $('times');
   const timeStatus = $('time-status');
+  const pageEmpty = document.getElementById('page-empty');
+  const pageEmptyNext = document.getElementById('page-empty-next') as HTMLButtonElement | null;
   const pauseBanner = $('pause-banner');
   const pauseMsg = $('pause-msg');
   const noticeWords = $('reschedule-notice');
+  const tzChip = document.getElementById('tz-chip') as HTMLButtonElement | null;
+  const tzChipGmt = document.getElementById('tz-chip-gmt');
   const clockButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-clock]'));
+
+  const confirmSection = document.querySelector<HTMLElement>('.reschedule-confirm');
+  const confirmNextBox = document.getElementById('confirm-next-box');
+  const confirmNextWhen = document.getElementById('confirm-next-when');
+  const confirmNextZone = document.getElementById('confirm-next-zone');
+  const confirmNextHost = document.getElementById('confirm-next-host');
+  const reschedBar = document.getElementById('resched-bar');
+  const reschedBarJump = document.getElementById('resched-bar-jump') as HTMLButtonElement | null;
+  const reschedBarText = document.getElementById('resched-bar-text');
+  const reschedBarBtn = document.getElementById('resched-bar-review') as HTMLButtonElement | null;
 
   const noteInput = $<HTMLTextAreaElement>('reschedule-note');
   const noteCount = $('reschedule-note-count');
@@ -260,26 +333,74 @@ export function initReschedulePage() {
   let days = new Map<string, Slot[]>();
   let tz = pickZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
   let fmt: ClockFormat = readClockFormat();
+  let currentView = 'loading';
+  let confirmInView = false;
   let isLoadingSlots = true;
   let isSubmitting = false;
   let day: string | null = null;
   let picked: Slot | null = null;
-  let month = horizonMonths(Date.now(), tz).first;
+
+  function syncTzChip(nowMs: number, zone = tz) {
+    const daySlots = !isLoadingSlots && day ? (days.get(day) ?? []) : [];
+    const pickedOnDay =
+      !isLoadingSlots && picked && day && guestDate(picked.startMs, zone) === day ? picked.startMs : null;
+    const dayFirstStartMs = isLoadingSlots
+      ? null
+      : zone === tz
+        ? (daySlots[0]?.startMs ?? null)
+        : (picked?.startMs ?? daySlots[0]?.startMs ?? null);
+    const label = chipLabelForDay(zone, {
+      isLoading: isLoadingSlots,
+      pickedStartMs: pickedOnDay,
+      dayFirstStartMs,
+      nowMs,
+    });
+    if (tzChipGmt) tzChipGmt.textContent = label.gmt;
+    if (tzChip) tzChip.setAttribute('aria-label', label.ariaLabel);
+  }
+
+  let closeCalendarSheet = () => {};
 
   const tzPicker = initTzPicker({
     initialZone: tz,
     initialFormat: fmt,
+    extraTriggers: tzChip ? [tzChip] : [],
+    onOpen() {
+      closeCalendarSheet();
+    },
+    onLabelChange({ zone }) {
+      syncTzChip(Date.now(), zone);
+    },
     onSelect(nextZone) {
       tz = nextZone;
       renderComparison();
       if (isLoadingSlots) {
-        month = horizonMonths(Date.now(), tz).first;
         renderCalendar();
       } else {
         regroup();
       }
     },
   });
+
+  const picker = initDatePicker({
+    onSheetOpen() {
+      tzPicker.close();
+    },
+    onDay(nextDay, reason) {
+      const changed = nextDay !== day;
+      day = nextDay;
+      if (reason === 'pick') picked = null;
+      errorEl.textContent = '';
+      if (changed) times.scrollTop = 0;
+      renderComparison();
+      renderCalendar();
+    },
+  });
+  closeCalendarSheet = () => picker.closeSheet();
+  const closeSheets = () => {
+    tzPicker.close();
+    picker.closeSheet();
+  };
 
   function syncClockToggle() {
     for (const btn of clockButtons) {
@@ -308,15 +429,6 @@ export function initReschedulePage() {
   noteInput.addEventListener('input', updateNoteCounter);
   updateNoteCounter();
 
-  prevBtn.addEventListener('click', () => {
-    month = addMonth(month, -1);
-    renderCalendar();
-  });
-  nextBtn.addEventListener('click', () => {
-    month = addMonth(month, 1);
-    renderCalendar();
-  });
-
   function updateTimesScrollState() {
     const hasMore = !isLoadingSlots && times.scrollHeight - times.scrollTop - times.clientHeight > 4;
     timesCol.dataset.more = String(hasMore);
@@ -324,15 +436,110 @@ export function initReschedulePage() {
   times.addEventListener('scroll', updateTimesScrollState, { passive: true });
   window.addEventListener('resize', updateTimesScrollState, { passive: true });
 
+  /** Single owner of the mobile sticky New time bar state, text, inert/tucked flags, and body[data-has-slot]. */
+  function syncRescheduleBar() {
+    const state = rescheduleBarState({
+      hasPicked: Boolean(picked),
+      view: currentView,
+      isSubmitting,
+      confirmInView,
+    });
+    document.body.dataset.hasSlot = String(state.hasSlot);
+    if (reschedBarText) {
+      reschedBarText.textContent = picked ? `New time · ${rescheduleSlotDisplay(picked.startMs, picked.endMs, tz, fmt).when}` : '';
+    }
+    if (reschedBarJump) {
+      reschedBarJump.disabled = state.buttonDisabled;
+      if (picked && state.hasSlot) reschedBarJump.setAttribute('aria-label', barJumpLabel(picked.startMs, tz, fmt));
+      else reschedBarJump.removeAttribute('aria-label');
+    }
+    if (reschedBarBtn) reschedBarBtn.disabled = state.buttonDisabled;
+    if (!reschedBar) return;
+    if (state.tucked) {
+      if (reschedBar.contains(document.activeElement) && !sendBtn.disabled) {
+        sendBtn.focus({ preventScroll: true });
+      }
+      reschedBar.dataset.tucked = 'true';
+      reschedBar.inert = true;
+    } else {
+      delete reschedBar.dataset.tucked;
+      reschedBar.inert = false;
+    }
+  }
+
+  function showView(view: string, focus = false) {
+    currentView = view;
+    if (view !== 'ready') {
+      confirmInView = false;
+      closeSheets();
+    }
+    const blocks = Array.from(document.querySelectorAll<HTMLElement>('[data-view]'));
+    for (const block of blocks) block.hidden = block.dataset.view !== view;
+    syncRescheduleBar();
+    if (focus) blocks.find((b) => b.dataset.view === view)?.querySelector('h1')?.focus();
+  }
+
+  reschedBarBtn?.addEventListener('click', () => {
+    if (isSubmitting || !picked) return;
+    confirmSection?.scrollIntoView({ block: 'center' });
+    sendBtn.focus({ preventScroll: true });
+  });
+
+  function jumpToPicked() {
+    if (!picked || isLoadingSlots || isSubmitting) return;
+    const pickedDay = guestDate(picked.startMs, tz);
+    day = pickedDay;
+    picker.syncToDay(day);
+    renderCalendar();
+    const slotBtn = Array.from(times.querySelectorAll<HTMLElement>('[data-start]')).find(
+      (el) => el.dataset.start === picked?.start,
+    );
+    if (slotBtn) {
+      slotBtn.focus({ preventScroll: true });
+      slotBtn.scrollIntoView({ block: 'nearest' });
+      revealPickedSlot('pick');
+    }
+  }
+  reschedBarJump?.addEventListener('click', jumpToPicked);
+
+  pageEmptyNext?.addEventListener('click', () => {
+    const nextDate = picker.nextOpenAfterPage(days);
+    if (!nextDate) return;
+    day = nextDate;
+    errorEl.textContent = '';
+    times.scrollTop = 0;
+    picker.syncToDay(day, { focus: true });
+    renderComparison();
+    renderCalendar();
+  });
+
+  if (typeof IntersectionObserver !== 'undefined') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        confirmInView = isConfirmIntersecting(entry);
+        syncRescheduleBar();
+      },
+      { threshold: CONFIRM_IO_THRESHOLD },
+    );
+    observer.observe(sendBtn);
+  }
+
+  syncRescheduleBar();
+
   function renderComparison() {
-    if (!booking) return;
+    if (!booking) {
+      syncRescheduleBar();
+      return;
+    }
     callEl.textContent = booking.callName;
     statusPillEl.textContent = booking.status === 'confirmed' ? 'Confirmed' : 'Pending approval';
 
-    currentWhenEl.textContent = whenLine(booking.startMs, booking.endMs, tz, fmt);
+    currentWhenEl.textContent = rescheduleSlotDisplay(booking.startMs, booking.endMs, tz, fmt).when;
     currentWhenEl.classList.toggle('is-struck', Boolean(picked));
     currentZoneEl.textContent = tz;
-    if (isSameOffsetAsHost(booking.startMs, tz)) {
+    if (isSameOffsetAsHost(booking.startMs, tz) && isSameOffsetAsHost(booking.endMs, tz)) {
       currentHostEl.hidden = true;
       currentHostEl.textContent = '';
     } else {
@@ -341,17 +548,28 @@ export function initReschedulePage() {
     }
 
     if (picked) {
+      const display = rescheduleSlotDisplay(picked.startMs, picked.endMs, tz, fmt);
+      const pickedSameOffset = isSameOffsetAsHost(picked.startMs, tz) && isSameOffsetAsHost(picked.endMs, tz);
+      const pickedHost = pickedSameOffset
+        ? ''
+        : `${timeRange(picked.startMs, picked.endMs, HOST_TIME_ZONE, fmt)} ${HOST_TIME_ZONE_LABEL}`;
       nextBoxEl.dataset.picked = 'true';
-      nextWhenEl.textContent = whenLine(picked.startMs, picked.endMs, tz, fmt);
+      nextWhenEl.textContent = display.when;
       nextZoneEl.hidden = false;
       nextZoneEl.textContent = tz;
-      if (isSameOffsetAsHost(picked.startMs, tz)) {
-        nextHostEl.hidden = true;
-        nextHostEl.textContent = '';
-      } else {
-        nextHostEl.hidden = false;
-        nextHostEl.textContent = `${timeRange(picked.startMs, picked.endMs, HOST_TIME_ZONE, fmt)} ${HOST_TIME_ZONE_LABEL}`;
+      nextHostEl.hidden = pickedSameOffset;
+      nextHostEl.textContent = pickedHost;
+      if (confirmNextBox) {
+        confirmNextBox.hidden = false;
+        confirmNextBox.dataset.picked = 'true';
       }
+      if (confirmNextWhen) confirmNextWhen.textContent = display.when;
+      if (confirmNextZone) confirmNextZone.textContent = display.zoneLine;
+      if (confirmNextHost) {
+        confirmNextHost.hidden = pickedSameOffset;
+        confirmNextHost.textContent = pickedHost;
+      }
+      sendBtn.setAttribute('aria-describedby', 'confirm-next-box');
     } else {
       nextBoxEl.dataset.picked = 'false';
       nextWhenEl.textContent = 'Select a new date and time';
@@ -359,46 +577,104 @@ export function initReschedulePage() {
       nextZoneEl.textContent = '';
       nextHostEl.hidden = true;
       nextHostEl.textContent = '';
+      if (confirmNextBox) {
+        confirmNextBox.hidden = true;
+        confirmNextBox.dataset.picked = 'false';
+      }
+      if (confirmNextWhen) confirmNextWhen.textContent = '';
+      if (confirmNextZone) confirmNextZone.textContent = '';
+      if (confirmNextHost) {
+        confirmNextHost.hidden = true;
+        confirmNextHost.textContent = '';
+      }
+      sendBtn.removeAttribute('aria-describedby');
     }
 
     const left = Math.max(0, booking.maxReschedules - booking.rescheduleCount);
-    remainingEl.textContent =
+    const remainingText =
       left === 1
         ? `1 reschedule remaining (${booking.rescheduleCount} of ${booking.maxReschedules} used).`
         : `${left} reschedules remaining (${booking.rescheduleCount} of ${booking.maxReschedules} used).`;
+    for (const el of remainingEls) el.textContent = remainingText;
 
     sendBtn.disabled = isSubmitting || !picked;
+    syncRescheduleBar();
   }
 
-  function regroup() {
+  function regroup(preservePage = false) {
+    const prevDay = day;
     days = byGuestDate(slots, tz);
     picked = slots.find((s) => s.start === picked?.start) ?? null;
-    if (picked) day = guestDate(picked.startMs, tz);
-    else if (!day || !days.has(day)) day = [...days.keys()][0] ?? null;
-    month = day ? day.slice(0, 7) : horizonMonths(Date.now(), tz).first;
+    if (picked) {
+      day = guestDate(picked.startMs, tz);
+      picker.syncToDay(day);
+    } else if (prevDay && days.has(prevDay)) {
+      day = prevDay;
+      picker.syncToDay(day);
+    } else if (preservePage && picker.mode() === 'rolling') {
+      day = picker.firstOpenOnPage(days);
+    } else {
+      day = [...days.keys()][0] ?? null;
+      picker.syncToDay(day);
+    }
     renderComparison();
     renderCalendar();
   }
 
-  function renderCalendar(focus?: string) {
+  function revealPickedSlot(trigger: RevealTrigger) {
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const hasUserFocus = Boolean(activeEl && activeEl !== document.body && activeEl !== document.documentElement);
+    const targetKind = selectRevealTarget({
+      isLoading: isLoadingSlots,
+      hasPicked: Boolean(picked),
+      trigger,
+      hasUserFocus,
+      sheetOpen: document.body.dataset.sheetOpen === 'true',
+    });
+    if (targetKind === 'none' || !picked) return;
+    if (!reschedBar || reschedBar.dataset.tucked === 'true') return;
+    const barHeight = reschedBar.offsetHeight;
+    if (barHeight <= 0) return;
+    const targetEl =
+      targetKind === 'focused'
+        ? activeEl
+        : Array.from(times.querySelectorAll<HTMLElement>('[data-start]')).find((el) => el.dataset.start === picked?.start);
+    if (!targetEl) return;
+    const rect = targetEl.getBoundingClientRect();
+    if (rect.top < 0) {
+      if (targetKind === 'slot') targetEl.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    const delta = slotRevealScrollDelta({
+      slotTop: rect.top,
+      slotBottom: rect.bottom,
+      barTop: reschedBar.getBoundingClientRect().top,
+      barHeight,
+      viewportHeight: window.innerHeight,
+    });
+    if (delta > 0) window.scrollBy({ top: delta, behavior: 'instant' });
+  }
+
+  function renderCalendar(focusStart?: string, revealTrigger: RevealTrigger = 'none') {
     const nowMs = Date.now();
-    const today = guestDate(nowMs, tz);
-    const { first, last } = horizonMonths(nowMs, tz);
-    const had = document.activeElement;
-    monthTitleEl.textContent = monthTitle(month);
+    picker.render({
+      loading: isLoadingSlots,
+      nowMs,
+      tz,
+      days: isLoadingSlots ? EMPTY_DAYS : days,
+      day: isLoadingSlots ? null : day,
+    });
 
     if (isLoadingSlots) {
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
-      grid.dataset.loading = 'true';
-      grid.setAttribute('aria-busy', 'true');
+      if (pageEmpty) pageEmpty.hidden = true;
+      times.hidden = false;
       times.setAttribute('aria-busy', 'true');
-      grid.replaceChildren(...monthGrid(month, EMPTY_DAYS).map((c) => cell(c, today)));
       dayTitle.textContent = '';
       const hostGmt = gmtLabel(HOST_TIME_ZONE, nowMs);
       daySub.textContent = isSameOffsetAsHost(nowMs, tz)
         ? `${HOST_TIME_ZONE_LABEL} time (${hostGmt})`
         : `Your time · Host: ${HOST_TIME_ZONE_LABEL} (${hostGmt})`;
+      syncTzChip(nowMs);
       const skels = Array.from({ length: SKELETON_COUNT }, () => {
         const bar = document.createElement('div');
         bar.className = 'time-skel';
@@ -410,13 +686,15 @@ export function initReschedulePage() {
       return;
     }
 
-    delete grid.dataset.loading;
-    grid.removeAttribute('aria-busy');
     times.removeAttribute('aria-busy');
-    prevBtn.disabled = month <= first;
-    nextBtn.disabled = month >= last;
-    grid.replaceChildren(...monthGrid(month, days).map((c) => cell(c, today)));
-
+    const showPageEmpty = picker.mode() === 'rolling' && days.size > 0 && day === null;
+    if (pageEmpty) {
+      pageEmpty.hidden = !showPageEmpty;
+      if (showPageEmpty && pageEmptyNext) {
+        pageEmptyNext.hidden = picker.nextOpenAfterPage(days) === null;
+      }
+    }
+    times.hidden = showPageEmpty;
     const daySlots = day ? (days.get(day) ?? []) : [];
     dayTitle.textContent = day ? longDate(day) : '';
     const refMs = daySlots[0]?.startMs ?? nowMs;
@@ -426,47 +704,23 @@ export function initReschedulePage() {
     daySub.textContent = sameOffset
       ? `${HOST_TIME_ZONE_LABEL} time (${hostGmt})`
       : `Your time · Host: ${HOST_TIME_ZONE_LABEL} (${hostGmt})`;
+    syncTzChip(nowMs);
     times.replaceChildren(...daySlots.map(timeRow));
     updateTimesScrollState();
 
-    if (focus) document.querySelector<HTMLElement>(focus)?.focus();
-    else if (had === prevBtn && prevBtn.disabled) nextBtn.focus();
-    else if (had === nextBtn && nextBtn.disabled) prevBtn.focus();
-  }
-
-  function cell(c: Cell, today: string): HTMLElement {
-    if (!c || !c.open) {
-      const blank = document.createElement('span');
-      if (c) {
-        blank.className = 'cal-closed';
-        blank.textContent = String(c.day);
-        if (c.date === today) {
-          blank.dataset.today = 'true';
-          blank.setAttribute('aria-current', 'date');
-        }
-      } else blank.setAttribute('aria-hidden', 'true');
-      return blank;
+    if (focusStart) {
+      const el = Array.from(times.querySelectorAll<HTMLElement>('[data-start]')).find(
+        (node) => node.dataset.start === focusStart,
+      );
+      const preventScroll = shouldPreventFocusScroll(
+        revealTrigger,
+        reschedBar?.offsetHeight ?? 0,
+        reschedBar?.dataset.tucked === 'true',
+      );
+      if (preventScroll) el?.focus({ preventScroll: true });
+      else el?.focus();
     }
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'cal-day';
-    button.textContent = String(c.day);
-    button.dataset.date = c.date;
-    if (c.date === today) {
-      button.dataset.today = 'true';
-      button.setAttribute('aria-current', 'date');
-    }
-    button.setAttribute('aria-label', longDate(c.date));
-    button.setAttribute('aria-pressed', String(c.date === day));
-    button.addEventListener('click', () => {
-      day = c.date;
-      picked = null;
-      errorEl.textContent = '';
-      times.scrollTop = 0;
-      renderComparison();
-      renderCalendar(`[data-date="${c.date}"]`);
-    });
-    return button;
+    revealPickedSlot(revealTrigger);
   }
 
   function timeRow(slot: Slot): HTMLElement {
@@ -491,7 +745,7 @@ export function initReschedulePage() {
       picked = slot;
       errorEl.textContent = '';
       renderComparison();
-      renderCalendar(`[data-start="${slot.start}"]`);
+      renderCalendar(slot.start, 'pick');
     });
     row.appendChild(button);
     return row;
@@ -537,13 +791,13 @@ export function initReschedulePage() {
       pauseBanner.hidden = true;
       timeStatus.textContent = notice || (list.length ? '' : 'No other free times right now.');
     }
-    regroup();
+    regroup(Boolean(notice));
   }
 
   function showBlocked(info: RescheduleBookingInfo, reason: RescheduleBlockReason, copy: string, focus = false) {
     $('blocked-copy').textContent = copy;
     $('blocked-call').textContent = info.callName;
-    $('blocked-when').textContent = whenLine(info.startMs, info.endMs, tz, fmt);
+    $('blocked-when').textContent = rescheduleSlotDisplay(info.startMs, info.endMs, tz, fmt).when;
     $('blocked-zone').textContent = tz;
     const cancelBtn = $<HTMLAnchorElement>('blocked-cancel');
     cancelBtn.href = cancelHref;
@@ -556,6 +810,7 @@ export function initReschedulePage() {
     isSubmitting = true;
     sendBtn.disabled = true;
     errorEl.textContent = '';
+    syncRescheduleBar();
 
     const outcome = rescheduleOutcome(
       await ask('/api/reschedule', {
@@ -578,10 +833,10 @@ export function initReschedulePage() {
           `Your request has been updated and I’ve been notified. I’ll reply within ${within} and send the Google Calendar invite once approved.`;
       }
       $('success-call').textContent = call ? callLine(call) : booking.callName;
-      $('success-when').textContent = whenLine(outcome.startMs, outcome.endMs, tz, fmt);
+      $('success-when').textContent = rescheduleSlotDisplay(outcome.startMs, outcome.endMs, tz, fmt).when;
       $('success-zone').textContent = tz;
       const hostEl = $('success-host');
-      if (isSameOffsetAsHost(outcome.startMs, tz)) {
+      if (isSameOffsetAsHost(outcome.startMs, tz) && isSameOffsetAsHost(outcome.endMs, tz)) {
         hostEl.hidden = true;
         hostEl.textContent = '';
       } else {
@@ -616,6 +871,7 @@ export function initReschedulePage() {
     }
 
     sendBtn.disabled = !picked;
+    syncRescheduleBar();
     sendBtn.focus();
     errorEl.textContent = outcome.message;
   });
@@ -624,7 +880,13 @@ export function initReschedulePage() {
     if (event.persisted) {
       isSubmitting = false;
       sendBtn.disabled = !picked;
+      closeSheets();
+      syncRescheduleBar();
     }
+  });
+
+  window.addEventListener('popstate', () => {
+    closeSheets();
   });
 
   if (!id || !token) {

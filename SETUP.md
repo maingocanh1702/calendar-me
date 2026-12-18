@@ -86,7 +86,7 @@ You should see no unapplied migrations (`0001`–`0006`), and the 5 tables `book
 ## 3. Set Up Cloudflare Turnstile
 
 1. In the **Cloudflare Dashboard**, go to **Turnstile** → **Add widget**.
-2. Name it (e.g. `booking`), add your production hostname (e.g. `book.yourdomain.com`), and choose **Managed** mode.
+2. Name it (e.g. `booking`), add your production hostname (e.g. `book.yourdomain.com`), and choose **Managed** mode (required for `appearance: 'interaction-only'` so verified humans see zero widget chrome while challenged requests still render the interactive challenge).
 3. Copy both the **Site Key** (public) and the **Secret Key** (private).
 4. Configure the public **Site Key** using either method:
    - **Option 1 (simplest):** replace `turnstileSiteKey` in [`src/config.ts`](./src/config.ts).

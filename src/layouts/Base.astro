@@ -36,6 +36,7 @@ const hasBack = Astro.slots.has('back');
     }
     <header class:list={['site-header', { 'has-back': hasBack }]}>
       <slot name="back" />
+      <slot name="header-title" />
       <a class="brand" href="/">
         <span class="monogram" aria-hidden="true">{HOST.monogram}</span>
         <span class="brand-name">{HOST.name}</span>

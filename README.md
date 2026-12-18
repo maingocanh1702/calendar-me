@@ -52,7 +52,8 @@ Mobile-first booking flow in editorial light and dark themes — rolling 2-week 
 - **Single-Use & VIP Invite Links + Iframe Embed:**
   - Generate expiring single-use links for `15`, `30`, `45`, or `60`-minute calls via `/link <mins> [vip]`, and revoke unused links inline via `/links`. VIP links auto-approve immediately and bypass minimum booking notice (falling back gracefully to manual review if Google is unreachable).
   - Embed the booking flow on your main site with `?embed=1`, locked to your configured `embedAllowedOrigins` via explicit `CSP frame-ancestors` (never wildcard).
-- **Polished Guest UX & Global DST Support:**
+- **Polished Mobile-First Guest UX & Global DST Support:**
+  - Adaptive mobile-first booking flow: rolling 2-week (or 1-week on compact phones) calendar with a one-tap **Month** bottom sheet, inline DST-aware time zone chip, sticky bottom bar with tap-to-jump, and a single-screen compact Step 2 form with progressive disclosure and `interaction-only` Turnstile — all keeping desktop (`> 640px`) spacious and unchanged.
   - Searchable IANA timezone combobox with legacy alias normalization (e.g. `Asia/Saigon` → `Asia/Ho_Chi_Minh`, `Asia/Calcutta` → `Asia/Kolkata`, `Europe/Kiev` → `Europe/Kyiv`) and `12h` / `24h` clock toggle synced across all pages.
   - Automatic DST handling for both host and guest time zones via native `Intl`, hiding duplicate host-time lines when offsets match.
   - URL prefill (`?date=&tz=&slot=&name=&email=&lang=&topic=&link=` with PII scrubbed from the address bar) + returning-guest `localStorage` autofill (never storing `topic`).
@@ -190,17 +191,18 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 │   └── google-auth.mjs          # One-time local Google OAuth helper (Node built-ins only)
 ├── src/
 │   ├── config.ts                # Single source of truth for host profile, schedule, embed origins & copy
+│   ├── components/              # Shared Astro components: DatePicker (rolling + Month sheet) & TzField
 │   ├── data/                    # Derived rules, call/invite types & reply-window wording helpers
 │   ├── layouts/                 # Base HTML layout (with ?embed=1 support)
 │   ├── pages/                   # Astro pages: /, /book/[type], /done, /reschedule, /cancel, /invite, /privacy
-│   ├── client/                  # Zero-framework browser scripts, tz-picker, RFC 5545 .ics & pure form rules
+│   ├── client/                  # Zero-framework browser scripts, date-picker, tz-picker, RFC 5545 .ics & pure rules
 │   ├── styles/                  # Design tokens (light/dark) and responsive CSS
 │   └── worker/
 │       ├── index.ts             # Worker fetch (API + static CSP) + scheduled entrypoints
 │       ├── scheduled.ts         # 15-minute cron (expiry, Telegram retry, pre-call brief, 90-day retention)
 │       ├── routes/              # /api/slots, /api/bookings, /api/reschedule, /api/cancel, /api/invite, /api/telegram
 │       └── lib/                 # D1 queries, slot engine + diagnostics, Google, Telegram, Resend, HMAC security
-├── test/                        # 1,060+ unit & integration tests running in workerd + D1
+├── test/                        # 1,130+ unit & integration tests running in workerd + D1
 ├── SETUP.md                     # Full production deployment & Google Calendar setup guide
 ├── CHANGELOG.md                 # Version history
 └── wrangler.toml                # Cloudflare Worker, Assets, D1, and Cron configuration

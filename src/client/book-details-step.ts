@@ -1,11 +1,13 @@
 // Step 2 of /book/[type] and /invite: summary, prefill & returning-guest autofill, optional extra
-// guest emails, inline checks, Turnstile, and POST /api/bookings.
+// guest emails, progressive disclosure for optional Website/Social, mobile auto-grow topic,
+// inline checks, interaction-only Turnstile, and POST /api/bookings.
 import { SITE_CONFIG } from '../config';
 import { DEFAULT_LANGUAGE, MAX_EXTRA_GUESTS } from '../data/meet';
 import {
   DONE_KEY,
   bookingBody,
   buildSavedGuest,
+  clampTextareaHeight,
   clearSavedGuest,
   doneSummary,
   fieldErrors,
@@ -15,7 +17,10 @@ import {
   outcomeFor,
   planPrefillApplication,
   readSavedGuest,
+  shouldClearTopicInlineStyle,
+  shouldExpandLinkField,
   topicCounter,
+  topicPlaceholder,
   writeSavedGuest,
   type Answer,
   type FormPrefill,
@@ -26,6 +31,8 @@ import { slotSummary, type ClockFormat, type Slot } from './slot-time-formatting
 
 const TURNSTILE_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 const TOKEN_WAIT_MS = 5000;
+const TOPIC_MIN_PX = 68;
+const TOPIC_MAX_PX = 152;
 const FIELDS: InlineField[] = ['name', 'email', 'topic', 'link'];
 
 type Turnstile = { render(box: HTMLElement, options: Record<string, unknown>): string; reset(widget: string): void };
@@ -63,6 +70,14 @@ export function initDetailsStep(
   const guestsAdd = document.getElementById('guests-add') as HTMLButtonElement | null;
   const guestsError = document.getElementById('guests-error') as HTMLElement | null;
   const guestRowTemplate = document.getElementById('guest-row-template') as HTMLTemplateElement | null;
+  const optionalActions = document.getElementById('optional-actions') as HTMLElement | null;
+  const linkField = document.getElementById('link-field') as HTMLElement | null;
+  const linkAdd = document.getElementById('link-add') as HTMLButtonElement | null;
+  const linkRemove = document.getElementById('link-remove') as HTMLButtonElement | null;
+  const mobileMq =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 640px)')
+      : null;
   type GuestRow = { el: HTMLElement; input: HTMLInputElement; errorEl: HTMLElement; removeBtn: HTMLButtonElement };
   const guestRows: GuestRow[] = [];
   const sendLabel = send.textContent ?? '';
@@ -73,6 +88,8 @@ export function initDetailsStep(
   let widget: string | null = null;
   let loading: Promise<void> | null = null;
   let blocked = false;
+  let userOpenedLink = false;
+  let appliedMobileTopicStyle = false;
 
   function currentLanguage(): string {
     const control = form.elements.namedItem('language') as RadioNodeList | HTMLInputElement | null;
@@ -119,12 +136,17 @@ export function initDetailsStep(
     }
     if (fromStorage.has('link')) {
       inputs.link.value = '';
+      userOpenedLink = false;
       showError('link', '');
     }
     if (fromStorage.has('language')) setLanguage(DEFAULT_LANGUAGE);
     if (autofillNote) autofillNote.hidden = true;
-    const firstCleared = (['name', 'email', 'link'] as const).find((f) => fromStorage.has(f));
-    (firstCleared ? inputs[firstCleared] : inputs.name).focus();
+    const firstCleared = (['name', 'email', 'link'] as const).find(
+      (f) => fromStorage.has(f) && (f !== 'link' || inputs.link.offsetParent !== null),
+    );
+    const fallbackTarget =
+      fromStorage.has('link') && linkAdd && !linkAdd.hidden && linkAdd.offsetParent !== null ? linkAdd : inputs.name;
+    (firstCleared ? inputs[firstCleared] : fallbackTarget).focus();
   });
 
   function loadTurnstile(): Promise<void> {
@@ -137,6 +159,7 @@ export function initDetailsStep(
           widget = turnstile()?.render(box, {
             sitekey: turnstileSiteKey,
             theme: 'auto',
+            appearance: 'interaction-only',
             callback: (t: string) => (token = t),
             'expired-callback': () => (token = ''),
             'error-callback': () => (token = ''),
@@ -167,10 +190,65 @@ export function initDetailsStep(
     }
   }
 
+  function syncOptionalActionsUi() {
+    if (!optionalActions) return;
+    const guestBtnHidden = !guestsAdd || guestsAdd.hidden;
+    const linkBtnHidden = !linkAdd || linkAdd.hidden;
+    optionalActions.dataset.mobileEmpty = String(guestBtnHidden && linkBtnHidden);
+  }
+
+  function syncLinkFieldUi() {
+    const linkErr = document.getElementById('link-error')?.textContent ?? '';
+    const expanded = shouldExpandLinkField(inputs.link.value, linkErr, userOpenedLink);
+    if (linkField) linkField.dataset.mobileCollapsed = expanded ? 'false' : 'true';
+    if (linkAdd) linkAdd.hidden = expanded;
+    syncOptionalActionsUi();
+  }
+
+  function syncTopicPlaceholder() {
+    inputs.topic.placeholder = topicPlaceholder(Boolean(mobileMq?.matches));
+  }
+
+  function syncTopicHeight() {
+    const ta = inputs.topic;
+    const isMobile = Boolean(mobileMq?.matches);
+    if (!isMobile) {
+      if (shouldClearTopicInlineStyle(isMobile, appliedMobileTopicStyle)) {
+        ta.style.height = '';
+        ta.style.overflowY = '';
+        appliedMobileTopicStyle = false;
+      }
+      return;
+    }
+    if (ta.offsetParent === null) return;
+    const pageX = window.scrollX;
+    const pageY = window.scrollY;
+    const prevScrollTop = ta.scrollTop;
+    const borderPx = Math.max(0, ta.offsetHeight - ta.clientHeight);
+    ta.style.height = `${TOPIC_MIN_PX}px`;
+    const { height, scrollable } = clampTextareaHeight(ta.scrollHeight + borderPx, TOPIC_MIN_PX, TOPIC_MAX_PX);
+    ta.style.height = `${height}px`;
+    ta.style.overflowY = scrollable ? 'auto' : 'hidden';
+    appliedMobileTopicStyle = true;
+    if (scrollable) ta.scrollTop = prevScrollTop;
+    if (window.scrollY !== pageY || window.scrollX !== pageX) {
+      window.scrollTo({ left: pageX, top: pageY, behavior: 'instant' });
+    }
+  }
+
+  function syncMobileTopicUi() {
+    syncTopicPlaceholder();
+    syncTopicHeight();
+  }
+
   function showError(field: InlineField, message: string) {
     $(`${field}-error`).textContent = message;
     if (message) inputs[field].setAttribute('aria-invalid', 'true');
     else inputs[field].removeAttribute('aria-invalid');
+    if (field === 'link') {
+      if (message) userOpenedLink = true;
+      syncLinkFieldUi();
+    }
   }
 
   function setGuestRowError(row: GuestRow, message: string) {
@@ -182,6 +260,7 @@ export function initDetailsStep(
   function syncGuestUi() {
     if (guestsList) guestsList.hidden = guestRows.length === 0;
     if (guestsAdd) guestsAdd.hidden = guestRows.length >= MAX_EXTRA_GUESTS;
+    syncOptionalActionsUi();
     guestRows.forEach((row, idx) => {
       const n = idx + 1;
       row.input.id = `guest-email-${n}`;
@@ -262,6 +341,34 @@ export function initDetailsStep(
   }
 
   guestsAdd?.addEventListener('click', addGuestRow);
+  linkAdd?.addEventListener('click', () => {
+    userOpenedLink = true;
+    syncLinkFieldUi();
+    inputs.link.focus();
+  });
+  linkRemove?.addEventListener('click', () => {
+    inputs.link.value = '';
+    userOpenedLink = false;
+    showError('link', '');
+    linkAdd?.focus();
+  });
+  inputs.link.addEventListener('focus', () => {
+    if (mobileMq?.matches) userOpenedLink = true;
+  });
+  mobileMq?.addEventListener('change', syncMobileTopicUi);
+  let lastTopicWidth = 0;
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver((entries) => {
+      const width = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (width <= 0 || width === lastTopicWidth) return;
+      lastTopicWidth = width;
+      syncTopicHeight();
+    }).observe(inputs.topic);
+  }
+
+  syncLinkFieldUi();
+  syncGuestUi();
+  syncMobileTopicUi();
 
   for (const field of FIELDS) {
     inputs[field].addEventListener('input', () => {
@@ -269,7 +376,10 @@ export function initDetailsStep(
       if (field === 'email') refreshErroredGuestRows();
     });
   }
-  inputs.topic.addEventListener('input', () => (counter.textContent = topicCounter(inputs.topic.value)));
+  inputs.topic.addEventListener('input', () => {
+    counter.textContent = topicCounter(inputs.topic.value);
+    syncTopicHeight();
+  });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -374,6 +484,9 @@ export function initDetailsStep(
     send.disabled = false;
     send.textContent = sendLabel;
     resetTurnstile();
+    counter.textContent = topicCounter(inputs.topic.value);
+    syncLinkFieldUi();
+    syncMobileTopicUi();
   });
 
   /** Fills the summary for the picked slot; the first call starts the fill timer and loads Turnstile. */
@@ -388,6 +501,13 @@ export function initDetailsStep(
     sumHost.hidden = !lines.hostTime;
     $('sum-mobile-title').textContent = lines.mobileTitle;
     $('sum-mobile-times').textContent = lines.mobileTimes;
+    syncLinkFieldUi();
+    syncMobileTopicUi();
+    // Callers invoke show() right before toggling body[data-step="details"]; re-measure once visible.
+    queueMicrotask(() => {
+      syncMobileTopicUi();
+      if (inputs.topic.offsetParent === null) requestAnimationFrame(syncMobileTopicUi);
+    });
     if (shownAt) return;
     shownAt = performance.now();
     loadTurnstile().catch(() => (blocked = true));

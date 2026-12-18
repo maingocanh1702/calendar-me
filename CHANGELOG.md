@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.1.0] - 2026-12-18
+
+### Added
+
+- **Mobile-First Step 1 Booking UX (Above-the-Fold Date & Slots):**
+  - Adaptive rolling mobile calendar (`src/components/DatePicker.astro`, `src/client/date-picker-state.ts`, `src/client/date-picker.ts`) showing **2 weeks** on standard phones and **1 week** on compact screens (`< 620px` height) with zero-CLS pre-paint sizing, month-boundary markers (`JAN`), and full screen-reader range announcements (`sr-only`).
+  - One-tap **Month** modal bottom sheet (`#cal-sheet`) with focus trap, fixed grid height, Escape/backdrop/Done focus return, and mutual sheet exclusion with the time zone picker.
+  - Inline mobile time zone chip (`#tz-chip`) in `.day-head` anchored to the displayed slot's DST instant, plus an in-sheet `12h | 24h` **Time format** toggle (`src/components/TzField.astro`).
+  - Single-row sticky bottom bar with `.bar-jump` tap-to-return-and-focus on `/book/[type]`, `/invite`, and `/reschedule` (including a sticky `Review` bar with `IntersectionObserver` tucking & `inert` management on `/reschedule`), plus `#page-empty` with **Next available** jump on empty rolling pages.
+- **Mobile-First Step 2 Single-Screen Compact Form:**
+  - Fits all required fields (`Your name`, `Email`, `What would you like to talk about?`), optional `Language` segmented pills, `+ Guest email` / `+ Website / social` progressive disclosure toggles, and the `Send request` CTA on one mobile screen with zero vertical scrolling.
+  - Auto-growing mobile `Topic` textarea (`68px → 152px`) with zero scroll jump while preserving manual desktop vertical resizing and empty desktop placeholder.
+  - Cloudflare Turnstile `appearance: 'interaction-only'` so verified human visitors see `0px` widget chrome while challenged sessions still render the interactive challenge.
+- **Tests:**
+  - Added 66 new unit tests (`test/ui-tz-picker-triggers.test.ts`, `test/ui-rolling-calendar.test.ts`, `test/ui-date-picker-state.test.ts`, `test/ui-details-step-mobile.test.ts`) covering rolling UTC calendar math, extreme timezone week boundaries, DST-spanning slot formatting, sticky-bar clearance, textarea clamping, and optional-field progressive disclosure.
+
 ## [v2.0.0] - 2026-12-18
 
 ### Added

@@ -420,6 +420,79 @@ export function addMonth(month: string, delta: number): string {
   return new Date(Date.UTC(y, m - 1 + delta, 1)).toISOString().slice(0, 7);
 }
 
+/** 'YYYY-MM-DD' + n days, UTC calendar math (no DST effects). */
+export function addDays(date: string, n: number): string {
+  const { y, m, d } = dateParts(date);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+/** Monday of the week that contains `date`. */
+export function weekStart(date: string): string {
+  return addDays(date, -dateParts(date).weekday);
+}
+
+/** Page start dates (Mondays): from weekStart(today) through the week that contains `last`, every 7 × weeksPerPage days. */
+export function rollingPages(today: string, last: string, weeksPerPage: 1 | 2): string[] {
+  const first = weekStart(today);
+  const stepDays = 7 * weeksPerPage;
+  const pages: string[] = [first];
+  let next = addDays(first, stepDays);
+  while (next <= last) {
+    pages.push(next);
+    next = addDays(next, stepDays);
+  }
+  return pages;
+}
+
+/** 7 × weeks cells from `start` (a Monday); never null; open when `open.has(date)`. */
+export function rollingGrid(
+  start: string,
+  weeks: number,
+  open: { has(date: string): boolean },
+): Array<Exclude<Cell, null>> {
+  const count = Math.max(0, Math.floor(weeks)) * 7;
+  const cells: Array<Exclude<Cell, null>> = [];
+  for (let i = 0; i < count; i++) {
+    const date = addDays(start, i);
+    cells.push({ date, day: Number(date.slice(8, 10)), open: open.has(date) });
+  }
+  return cells;
+}
+
+/** 'Dec 14 – 27', 'Dec 28 – Jan 10' (visible title for rolling pages). */
+export function rangeTitle(start: string, end: string): string {
+  const a = dateParts(start);
+  const b = dateParts(end);
+  const mA = MONTHS[a.m - 1].slice(0, 3);
+  const mB = MONTHS[b.m - 1].slice(0, 3);
+  return a.y === b.y && a.m === b.m ? `${mA} ${a.d} – ${b.d}` : `${mA} ${a.d} – ${mB} ${b.d}`;
+}
+
+/** 'December 14 to 27, 2026', 'December 28, 2026 to January 10, 2027' (aria-live text). */
+export function rangeLabel(start: string, end: string): string {
+  const a = dateParts(start);
+  const b = dateParts(end);
+  const mA = MONTHS[a.m - 1];
+  const mB = MONTHS[b.m - 1];
+  if (a.y === b.y && a.m === b.m) return `${mA} ${a.d} to ${b.d}, ${a.y}`;
+  if (a.y === b.y) return `${mA} ${a.d} to ${mB} ${b.d}, ${b.y}`;
+  return `${mA} ${a.d}, ${a.y} to ${mB} ${b.d}, ${b.y}`;
+}
+
+/** Index of the last page whose start ≤ date, clamped to [0, pages.length - 1]. */
+export function pageOf(date: string, pages: readonly string[]): number {
+  for (let i = pages.length - 1; i >= 0; i--) {
+    if (pages[i] <= date) return i;
+  }
+  return 0;
+}
+
+/** 'JAN' for the first day of a month, otherwise null. */
+export function monthMarker(date: string): string | null {
+  const { m, d } = dateParts(date);
+  return d === 1 ? MONTHS[m - 1].slice(0, 3).toUpperCase() : null;
+}
+
 /** 'Tue, Dec 22 · 2:00–3:00 PM' or 'Tue, Dec 22 · 14:00–15:00'. */
 export const whenLine = (startMs: number, endMs: number, tz: string, fmt: ClockFormat = '12h') =>
   `${shortDate(guestDate(startMs, tz))} · ${timeRange(startMs, endMs, tz, fmt)}`;

@@ -1,6 +1,6 @@
 // Booking form rules in the browser. `routes/bookings.ts` is the server authority; these checks mirror
 // its limits and messages so guests get instant feedback without a round trip.
-import { CALL_LANGUAGES, DEFAULT_LANGUAGE, findCallType, isCallLanguage, MAX_EXTRA_GUESTS } from '../data/meet';
+import { CALL_LANGUAGES, DEFAULT_LANGUAGE, findCallType, isCallLanguage, MAX_EXTRA_GUESTS, PAGE_COPY } from '../data/meet';
 import { replyWindowText } from '../data/reply-window';
 import { clean, countLinks } from '../worker/lib/security';
 import { canonicalZone, city, isIsoDate, isZone, pickZone, whenLine, type ClockFormat } from './slot-time-formatting';
@@ -57,6 +57,40 @@ export function fieldErrors(v: FormValues): Partial<FormValues> {
 
 /** '130 / 1,000': counts what the topic check counts. */
 export const topicCounter = (topic: string) => `${thousands(topicText(topic).length)} / ${thousands(TOPIC_MAX)}`;
+
+/** Clamps an auto-growing textarea height between minPx and maxPx; returns overflow flag. */
+export function clampTextareaHeight(
+  scrollHeight: number,
+  minPx: number,
+  maxPx: number,
+): { height: number; scrollable: boolean } {
+  const low = Number.isFinite(minPx) ? Math.max(0, minPx) : 0;
+  const high = Number.isFinite(maxPx) ? Math.max(low, maxPx) : low;
+  const measured = Number.isFinite(scrollHeight) ? scrollHeight : low;
+  const height = Math.min(high, Math.max(low, measured));
+  return { height, scrollable: measured > high };
+}
+
+/** Mobile-only placeholder for textarea#topic: desktop keeps the full hint below instead. */
+export const TOPIC_MOBILE_PLACEHOLDER = PAGE_COPY.topicHint;
+
+/** Returns the topic placeholder on phones and an empty string on desktop so desktop layout and screen readers stay unchanged. */
+export function topicPlaceholder(isMobile: boolean): string {
+  return isMobile ? TOPIC_MOBILE_PLACEHOLDER : '';
+}
+
+/**
+ * True when inline topic textarea styles set by mobile auto-grow must be cleared on desktop.
+ * Keeps desktop users' manual `resize: vertical` inline height intact when mobile styles were never applied.
+ */
+export function shouldClearTopicInlineStyle(isMobile: boolean, appliedMobileStyle: boolean): boolean {
+  return !isMobile && appliedMobileStyle;
+}
+
+/** True when the optional Website/Social field must be expanded on mobile (has value, active error, or user opened it). */
+export function shouldExpandLinkField(linkValue: string, linkError: string, userOpened: boolean): boolean {
+  return userOpened || clean(linkValue).trim() !== '' || clean(linkError).trim() !== '';
+}
 
 /** Cleans and trims optional extra guest inputs, dropping blank rows before submitting. */
 export function normalizeExtraGuests(guests: readonly string[]): string[] {

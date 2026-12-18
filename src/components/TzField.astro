@@ -1,0 +1,73 @@
+---
+// Time zone field shared by /book/[type], /invite, and /reschedule.
+// Desktop (> 640 px): label + 12h/24h toggle + trigger under the month grid.
+// Phones (≤ 640 px): the label row, trigger, and note are hidden; the chip in the day head opens
+// the same popover (still mounted inside .tz-picker), whose sheet head carries the 12h/24h toggle.
+import { gmtLabel } from '../client/slot-time-formatting';
+import { HOST_TIME_ZONE, HOST_TIME_ZONE_LABEL } from '../data/meet';
+
+interface Props {
+  note?: string;
+}
+
+const HOST_GMT = gmtLabel(HOST_TIME_ZONE, Date.now());
+const { note = `Detected from your browser. Host time is ${HOST_TIME_ZONE_LABEL} (${HOST_GMT}).` } = Astro.props;
+---
+
+<div class="tz-field">
+  <div class="tz-head desk-only">
+    <label class="tz-label" id="tz-label" for="tz-trigger">Time zone</label>
+    <div class="clock-toggle" role="group" aria-label="Time format">
+      <button type="button" class="clock-btn" data-clock="12h" aria-pressed="true">12h</button>
+      <button type="button" class="clock-btn" data-clock="24h" aria-pressed="false">24h</button>
+    </div>
+  </div>
+  <div class="tz-picker" id="tz-picker">
+    <button
+      type="button"
+      class="input tz-trigger desk-only"
+      id="tz-trigger"
+      aria-haspopup="listbox"
+      aria-expanded="false"
+      aria-controls="tz-list"
+      aria-labelledby="tz-label tz-value"
+    >
+      <svg class="tz-globe" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18" /></svg>
+      <span class="tz-value" id="tz-value"></span>
+      <span class="tz-now" id="tz-now"></span>
+      <svg class="tz-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+    <div class="tz-backdrop sheet-backdrop mobile-only" id="tz-backdrop" hidden></div>
+    <div class="tz-popover sheet" id="tz-popover" hidden>
+      <div class="tz-sheet-head mobile-only">
+        <span id="tz-sheet-title">Select time zone</span>
+        <button type="button" class="tz-close" id="tz-close" aria-label="Close time zone picker">Done</button>
+      </div>
+      <div class="tz-sheet-clock mobile-only">
+        <span class="tz-label" id="tz-clock-label">Time format</span>
+        <div class="clock-toggle" role="group" aria-labelledby="tz-clock-label">
+          <button type="button" class="clock-btn" data-clock="12h" aria-pressed="true">12h</button>
+          <button type="button" class="clock-btn" data-clock="24h" aria-pressed="false">24h</button>
+        </div>
+      </div>
+      <div class="tz-search-wrap">
+        <input
+          type="text"
+          class="input tz-search"
+          id="tz-search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="false"
+          aria-controls="tz-list"
+          aria-label="Search city or time zone"
+          placeholder="Search city or time zone…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+      <div class="tz-list" id="tz-list" role="listbox" aria-labelledby="tz-label"></div>
+      <p class="tz-empty" id="tz-empty" role="status" hidden>No matching time zones.</p>
+    </div>
+  </div>
+  <p class="note desk-only" id="tz-note">{note}</p>
+</div>

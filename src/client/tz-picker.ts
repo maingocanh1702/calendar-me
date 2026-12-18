@@ -21,15 +21,65 @@ export type ZoneEntry = {
   searchText: string;
 };
 
+export type TzPickerLabel = {
+  zone: string;
+  gmt: string;
+  now: string;
+};
+
 export type TzPickerOptions = {
   initialZone: string;
   initialFormat: ClockFormat;
   onSelect: (tz: string) => void;
+  /** Extra buttons that open the same popover (e.g. the mobile day-head chip). Default: none. */
+  extraTriggers?: HTMLButtonElement[];
+  /** Called after the zone or clock changes so the page can relabel its chips. */
+  onLabelChange?: (label: TzPickerLabel) => void;
+  /** Called before setting body[data-sheet-open="true"] so another sheet can close first. */
+  onOpen?: () => void;
 };
 
 export type TzPickerHandle = {
   setFormat: (fmt: ClockFormat) => void;
+  /** Closes the popover/sheet without returning focus (for mutual exclusion or leaving Step 1). */
+  close: () => void;
 };
+
+export type ContainsTarget = {
+  contains: (target: Node | null) => boolean;
+};
+
+/**
+ * True when `target` is inside the picker container or any of its trigger buttons.
+ * Uses only `contains` so it can be unit-tested without a DOM.
+ */
+export function isInsidePicker(
+  target: Node | null,
+  container: ContainsTarget,
+  triggers: readonly ContainsTarget[],
+): boolean {
+  if (!target) return false;
+  if (container.contains(target)) return true;
+  return triggers.some((btn) => btn.contains(target));
+}
+
+/**
+ * Computes the mobile day-head chip label and ARIA text for `tz` at the displayed day/slot instant
+ * (falling back to `nowMs` when loading or empty) so DST transitions never make the chip offset
+ * contradict the slot times shown below it, and reloads never reuse stale rejected-slot instants.
+ */
+export function chipLabelForDay(
+  tz: string,
+  opts: { isLoading?: boolean; pickedStartMs?: number | null; dayFirstStartMs?: number | null; nowMs: number },
+): { gmt: string; ariaLabel: string } {
+  const zone = pickZone(tz);
+  const instantMs = opts.isLoading ? opts.nowMs : (opts.pickedStartMs ?? opts.dayFirstStartMs ?? opts.nowMs);
+  const gmt = gmtLabel(zone, instantMs);
+  return {
+    gmt,
+    ariaLabel: `Time zone: ${zone} (${gmt}). Change time zone`,
+  };
+}
 
 /** Extra country/abbreviations so searching "vietnam", "uk", "nyc", "india", "utc" finds the right zone. */
 const EXTRA_KEYWORDS: Readonly<Record<string, string>> = {
@@ -133,19 +183,31 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
   const search = $<HTMLInputElement>('tz-search');
   const list = $('tz-list');
   const emptyEl = $('tz-empty');
+  const triggers = Array.from(new Set([trigger, ...(options.extraTriggers ?? [])]));
+  const sheetControls = Array.from(popover.querySelectorAll<HTMLElement>('#tz-close, .tz-sheet-clock button'));
 
   let currentTz = pickZone(options.initialZone);
   let currentFmt: ClockFormat = options.initialFormat;
   let isOpen = false;
+  let lastTrigger: HTMLButtonElement = trigger;
   let entries: ZoneEntry[] = [];
   let filtered: ZoneEntry[] = [];
   let optionEls: HTMLElement[] = [];
   let activeIndex = -1;
   let lastQuery = '';
 
+  function syncExpanded(expanded: boolean) {
+    const value = String(expanded);
+    for (const btn of triggers) btn.setAttribute('aria-expanded', value);
+    search.setAttribute('aria-expanded', value);
+  }
+
   function updateTrigger(nowMs: number) {
-    valueEl.textContent = `${currentTz} (${gmtLabel(currentTz, nowMs)})`;
-    nowEl.textContent = clock(nowMs, currentTz, currentFmt);
+    const gmt = gmtLabel(currentTz, nowMs);
+    const now = clock(nowMs, currentTz, currentFmt);
+    valueEl.textContent = `${currentTz} (${gmt})`;
+    nowEl.textContent = now;
+    options.onLabelChange?.({ zone: currentTz, gmt, now });
   }
 
   function setActive(index: number, scroll: boolean) {
@@ -240,18 +302,19 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
     });
   }
 
-  function open() {
+  function open(from: HTMLButtonElement) {
     if (isOpen) return;
+    options.onOpen?.();
     const nowMs = Date.now();
     entries = buildZoneEntries(currentTz, nowMs);
     search.value = '';
     lastQuery = '';
+    lastTrigger = from;
     isOpen = true;
     popover.hidden = false;
     backdrop.hidden = false;
     document.body.dataset.sheetOpen = 'true';
-    trigger.setAttribute('aria-expanded', 'true');
-    search.setAttribute('aria-expanded', 'true');
+    syncExpanded(true);
     renderOptions('', nowMs, true);
     search.focus();
   }
@@ -262,10 +325,15 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
     popover.hidden = true;
     backdrop.hidden = true;
     delete document.body.dataset.sheetOpen;
-    trigger.setAttribute('aria-expanded', 'false');
-    search.setAttribute('aria-expanded', 'false');
+    syncExpanded(false);
     search.removeAttribute('aria-activedescendant');
-    if (returnFocus) trigger.focus();
+    if (returnFocus) {
+      const target =
+        lastTrigger.offsetParent !== null
+          ? lastTrigger
+          : (triggers.find((btn) => btn.offsetParent !== null) ?? lastTrigger);
+      target.focus();
+    }
   }
 
   function select(zoneId: string) {
@@ -283,17 +351,18 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
     setActive(next, true);
   }
 
-  trigger.addEventListener('click', () => {
-    if (isOpen) close(true);
-    else open();
-  });
-
-  trigger.addEventListener('keydown', (event) => {
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      open();
-    }
-  });
+  for (const btn of triggers) {
+    btn.addEventListener('click', () => {
+      if (isOpen) close(true);
+      else open(btn);
+    });
+    btn.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        open(btn);
+      }
+    });
+  }
 
   search.addEventListener('input', () => {
     const normalized = search.value.trim().toLowerCase();
@@ -316,7 +385,8 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
       event.preventDefault();
       close(true);
     } else if (event.key === 'Tab') {
-      if (event.shiftKey && closeBtn && closeBtn.offsetParent !== null) return;
+      // On phones, Shift+Tab walks backward through 24h -> 12h -> Done before leaving the sheet.
+      if (event.shiftKey && sheetControls.some((el) => el.offsetParent !== null)) return;
       close(false);
     }
   });
@@ -338,7 +408,7 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
   document.addEventListener('pointerdown', (event) => {
     if (!isOpen) return;
     const target = event.target as Node | null;
-    if (target && !container.contains(target)) close(false);
+    if (target && !isInsidePicker(target, container, triggers)) close(false);
   });
 
   window.setInterval(() => {
@@ -351,6 +421,9 @@ export function initTzPicker(options: TzPickerOptions): TzPickerHandle {
     setFormat(fmt: ClockFormat) {
       currentFmt = fmt;
       refreshLiveClocks(Date.now());
+    },
+    close() {
+      close(false);
     },
   };
 }
