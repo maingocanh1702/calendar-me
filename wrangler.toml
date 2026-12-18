@@ -1,0 +1,36 @@
+# Single Cloudflare Worker serving the static Astro booking site, /api/* routes,
+# D1 database, and a 15-minute expiry/retry cron trigger.
+name = "calendly-alternative"
+main = "src/worker/index.ts"
+compatibility_date = "2026-04-26"
+compatibility_flags = ["nodejs_compat"]
+
+# `wrangler dev` (`npm run dev`) builds the Astro site first and rebuilds it when src/ changes.
+[build]
+command = "npm run build"
+watch_dir = "src"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "calendly-alternative"
+# Placeholder for local dev. Run `npx wrangler d1 create calendly-alternative` and paste your real database_id here.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Non-secret runtime config. Secrets are set with `npx wrangler secret put` (see .dev.vars.example and SETUP.md).
+[vars]
+SITE_URL = "https://book.example.com"
+HOST_NAME = "Alex Rivera"
+MAIL_FROM = "hi@example.com"
+# Comma-separated Google Calendar IDs whose busy times block slots.
+# Standard Gmail setup: "primary"
+# Custom-domain organizer + personal Gmail busy sync: "primary,you@gmail.com" (see SETUP.md)
+GOOGLE_CALENDAR_IDS = "primary"

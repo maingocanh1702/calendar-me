@@ -1,0 +1,41 @@
+{
+  "name": "calendly-alternative",
+  "version": "1.0.0",
+  "description": "Free, self-hosted Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram approval, and Resend email.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maingocanh1702/calendly-alternative.git"
+  },
+  "keywords": [
+    "calendly-alternative",
+    "scheduling",
+    "booking",
+    "cloudflare-workers",
+    "d1",
+    "astro",
+    "google-calendar",
+    "google-meet",
+    "telegram-bot",
+    "resend",
+    "self-hosted"
+  ],
+  "scripts": {
+    "dev": "npm run migrate:local && wrangler dev --var DEV_MODE:1 --var TELEGRAM_CHAT_ID:0 --var TELEGRAM_WEBHOOK_SECRET:dev-local-webhook-secret",
+    "build": "astro build",
+    "test": "vitest run",
+    "typecheck": "astro check",
+    "google:auth": "node scripts/google-auth.mjs",
+    "migrate:local": "wrangler d1 migrations apply DB --local"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@cloudflare/vitest-pool-workers": "0.15.1",
+    "@cloudflare/workers-types": "4.20260702.1",
+    "astro": "5.18.2",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.86.0"
+  }
+}

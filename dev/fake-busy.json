@@ -1,0 +1,5 @@
+[
+  { "startInMinutes": 1560, "durationMinutes": 60 },
+  { "startInMinutes": 2940, "durationMinutes": 90 },
+  { "startInMinutes": 7200, "durationMinutes": 120 }
+]

@@ -1,0 +1,68 @@
+---
+// `/` — choose a call type. All copy, host info, and call types come from `src/config.ts`.
+import Base from '../layouts/Base.astro';
+import { CALL_TYPES, HOST, PAGE_COPY } from '../data/meet';
+---
+
+<Base title={`Book a call with ${HOST.shortName}`}>
+  <main class="home">
+    <div class="home-lead">
+      <p class="eyebrow">{PAGE_COPY.eyebrow}</p>
+      <h1>{PAGE_COPY.headline}</h1>
+      <p class="lead">{PAGE_COPY.lead}</p>
+    </div>
+    <div class="cards">
+      {
+        CALL_TYPES.map((call) => (
+          <a class="card" href={`/book/${call.minutes}`}>
+            <span class={`badge ${call.badge}`}>{call.minutes} min</span>
+            <span class="card-title">{call.name}</span>
+            <span class="card-blurb">{call.blurb}</span>
+            <span class="card-meta">
+              <span>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2" /><path d="M16 10l5-3v10l-5-3" /></svg>
+                Google Meet
+              </span>
+              <span>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8 12l3 3 5-6" /></svg>
+                Approved by me
+              </span>
+            </span>
+            <span class="card-cta">
+              See times
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+            </span>
+          </a>
+        ))
+      }
+    </div>
+    <section class="reasons">
+      <div class="reason reason-good">
+        <h2>{PAGE_COPY.goodReasonsTitle}</h2>
+        <ul>
+          {PAGE_COPY.goodReasons.map((item) => <li>{item}</li>)}
+        </ul>
+      </div>
+      <div class="reason reason-not">
+        <h2>{PAGE_COPY.notForTitle}</h2>
+        <ul>
+          {PAGE_COPY.notFor.map((item) => <li>{item}</li>)}
+        </ul>
+      </div>
+    </section>
+    <section class="how">
+      <h2>{PAGE_COPY.howItWorksTitle}</h2>
+      <ol>
+        {
+          PAGE_COPY.howItWorks.map((step, i) => (
+            <li>
+              <span class="step-num">{i + 1}</span>
+              <span>{step}</span>
+            </li>
+          ))
+        }
+      </ol>
+    </section>
+    <p class="small-print">Prefer writing? <a href={`mailto:${HOST.contactEmail}`}>{HOST.contactEmail}</a></p>
+  </main>
+</Base>

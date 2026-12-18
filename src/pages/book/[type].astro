@@ -1,0 +1,240 @@
+---
+// `/book/[type]` — two-step booking flow (Step 1: pick a date & time, Step 2: guest details).
+// Both steps live in one DOM controlled by `body[data-step]` (.on-time / .on-details).
+import Base from '../../layouts/Base.astro';
+import { topicCounter } from '../../client/booking-form-rules';
+import { gmtLabel } from '../../client/slot-time-formatting';
+import { SITE_CONFIG } from '../../config';
+import {
+  CALL_LANGUAGES,
+  CALL_TYPES,
+  DEFAULT_LANGUAGE,
+  DEFAULT_NOTICE_HOURS,
+  HORIZON_MS,
+  HOST,
+  HOST_TIME_ZONE,
+  HOST_TIME_ZONE_LABEL,
+  PAGE_COPY,
+} from '../../data/meet';
+import { noticeText } from '../../data/reply-window';
+
+export function getStaticPaths() {
+  return CALL_TYPES.map((call) => ({ params: { type: String(call.minutes) }, props: { call } }));
+}
+
+interface Props {
+  call: (typeof CALL_TYPES)[number];
+}
+const { call } = Astro.props;
+const WEEKDAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+const HOUR_MS = 3_600_000;
+const NOTICE_WORDS = noticeText(DEFAULT_NOTICE_HOURS);
+const HORIZON_DAYS = HORIZON_MS / (24 * HOUR_MS);
+const HOST_GMT = gmtLabel(HOST_TIME_ZONE, Date.now());
+const turnstileSiteKey = import.meta.env.PUBLIC_TURNSTILE_SITE_KEY || SITE_CONFIG.turnstileSiteKey;
+---
+
+<Base title="Pick a time">
+  <a slot="back" class="hdr-back mobile-only on-time" href="/" aria-label="Back to call types">
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+  </a>
+  <button slot="back" type="button" class="hdr-back mobile-only on-details" aria-label="Change time" data-change-time>
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+  </button>
+
+  <main class="book" id="book" data-type={call.minutes} data-name={call.name} data-turnstile-key={turnstileSiteKey}>
+    <a class="back-link desk-only on-time" href="/">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+      All call types
+    </a>
+    <button type="button" class="back-link desk-only on-details" data-change-time>
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+      Change time
+    </button>
+
+    <div class="book-card">
+      <aside class="book-aside">
+        <p class="aside-host desk-only">{HOST.name}</p>
+        <h1 class="call-title" tabindex="-1" data-heading="time">{call.name}</h1>
+        <h1 class="mobile-only on-details" tabindex="-1" data-heading="details">Your details</h1>
+        <p class="call-meta mobile-only on-time"><span>{call.minutes} min</span><span>Google Meet</span><span>Approved by me</span></p>
+        <div class="summary desk-only on-details">
+          <span class="summary-main" id="sum-when"></span>
+          <span id="sum-zone"></span>
+          <span id="sum-host"></span>
+        </div>
+        <div class="summary summary-mobile mobile-only on-details">
+          <span class="summary-main" id="sum-mobile-title"></span>
+          <span id="sum-mobile-times"></span>
+          <button type="button" class="summary-change" aria-label="Change time" data-change-time>Change</button>
+        </div>
+        <ul class="call-facts desk-only">
+          <li class="on-time">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+            {call.minutes} minutes
+          </li>
+          <li>
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2" /><path d="M16 10l5-3v10l-5-3" /></svg>
+            Google Meet, link sent after approval
+          </li>
+          <li>
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8 12l3 3 5-6" /></svg>
+            I review each request within 24 hours
+          </li>
+          {
+            PAGE_COPY.asideNote && (
+              <li class="on-time">
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h11v8H8l-4 3z" /><path d="M15 9h5v8l-3-2h-6v-2" /></svg>
+                <span>{PAGE_COPY.asideNote}</span>
+              </li>
+            )
+          }
+        </ul>
+        <p class="call-blurb desk-only on-time">{call.blurb}</p>
+      </aside>
+
+      <section class="pick on-time" aria-labelledby="pick-title">
+        <div class="cal">
+          <h2 id="pick-title" class="desk-only">Select a date and time</h2>
+          <div class="month-head">
+            <span class="month-title" id="month-title" aria-live="polite"></span>
+            <span class="month-nav">
+              <button type="button" class="month-btn" id="prev-month" aria-label="Previous month" disabled>
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
+              </button>
+              <button type="button" class="month-btn" id="next-month" aria-label="Next month" disabled>
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+              </button>
+            </span>
+          </div>
+          <div class="cal-grid">
+            {WEEKDAYS.map((d) => <span class="cal-dow">{d}</span>)}
+            <div class="cal-days" id="cal-days"></div>
+          </div>
+          <div class="tz-field">
+            <label class="tz-label" for="tz">Time zone</label>
+            <select class="input" id="tz"></select>
+            <p class="note desk-only">Detected from your browser. Host time is {HOST_TIME_ZONE_LABEL} (<span data-host-gmt>{HOST_GMT}</span>).</p>
+          </div>
+        </div>
+        <div class="times-col">
+          <div class="day-head">
+            <p class="day-title" id="day-title"></p>
+            <p class="note">Your time · Host: {HOST_TIME_ZONE_LABEL} (<span data-host-gmt>{HOST_GMT}</span>)</p>
+            <p class="status" id="time-status" role="status" tabindex="-1"></p>
+          </div>
+          <div class="times" id="times" role="group" aria-labelledby="day-title"></div>
+        </div>
+      </section>
+
+      <form class="details on-details" id="details-form" novalidate aria-labelledby="details-title">
+        <h2 class="desk-only" id="details-title" tabindex="-1" data-heading="details">Tell me a little about you</h2>
+        <div class="field-pair">
+          <div class="field">
+            <label for="name">Your name</label>
+            <input class="input" id="name" name="name" autocomplete="name" aria-describedby="name-error" />
+            <span class="field-error" id="name-error"></span>
+          </div>
+          <div class="field">
+            <label for="email">Email</label>
+            <input class="input" id="email" name="email" type="email" autocomplete="email" aria-describedby="email-error" />
+            <span class="field-error" id="email-error"></span>
+          </div>
+        </div>
+        {
+          CALL_LANGUAGES.length > 1 ? (
+            <fieldset class="langs">
+              <legend>Language for the call</legend>
+              <div class="pills">
+                {CALL_LANGUAGES.map((lang, index) => (
+                  <label class="pill">
+                    <input type="radio" name="language" value={lang.code} checked={index === 0} />
+                    {lang.nativeLabel ? (
+                      <span>
+                        {lang.name} (<span lang={lang.code}>{lang.nativeLabel}</span>)
+                      </span>
+                    ) : (
+                      lang.name
+                    )}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          ) : (
+            <input type="hidden" name="language" value={DEFAULT_LANGUAGE} />
+          )
+        }
+        <div class="field">
+          <label for="topic">What would you like to talk about?</label>
+          <textarea class="input" id="topic" name="topic" rows="5" aria-describedby="topic-hint topic-error"></textarea>
+          <span class="hint">
+            <span id="topic-hint">{PAGE_COPY.topicHint}</span>
+            <span class="count desk-only" id="topic-count">{topicCounter('')}</span>
+          </span>
+          <span class="field-error" id="topic-error"></span>
+        </div>
+        <div class="field">
+          <label for="link">Social profile or website <span class="optional">(optional)</span></label>
+          <input class="input" id="link" name="link" type="url" placeholder="https://" autocomplete="url" aria-describedby="link-error" />
+          <span class="field-error" id="link-error"></span>
+        </div>
+        <div class="hp" aria-hidden="true"><input name="website" type="text" tabindex="-1" autocomplete="off" /></div>
+        <div class="turnstile" id="turnstile"></div>
+        <div class="send-row">
+          <p class="form-error" id="form-error" role="alert"></p>
+          <button type="submit" class="btn-primary" id="send">Send request</button>
+        </div>
+        <p class="form-note">
+          Nothing is booked yet. Once I approve, you’ll get a Google Calendar invite with the Meet link.<span class="desk-only"> If I can’t make it, you’ll hear that by email too.</span>
+        </p>
+      </form>
+    </div>
+
+    <p class="book-foot desk-only on-time">Only times I’m free are shown. Booking opens <span id="book-notice">{NOTICE_WORDS}</span> ahead and up to {HORIZON_DAYS} days out.</p>
+    <div class="bar mobile-only on-time">
+      <span id="bar-text">Pick a time to continue</span>
+      <button type="button" class="btn-primary" id="bar-next" disabled>Next</button>
+    </div>
+    <template id="next-template">
+      <button type="button" class="next-inline desk-only">
+        Next
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+      </button>
+    </template>
+  </main>
+</Base>
+
+<script>
+  import { initDetailsStep } from '../../client/book-details-step';
+  import { initTimeStep } from '../../client/book-time-step';
+
+  const root = document.getElementById('book') as HTMLElement;
+  const type = Number(root.dataset.type);
+
+  /** Shows step 1 ("time") or step 2 ("details") and, unless `focusHeading` is false, moves focus to its heading at this width. */
+  function setStep(step: 'time' | 'details', focusHeading = true) {
+    document.body.dataset.step = step;
+    document.title = step === 'details' ? 'Your details' : 'Pick a time';
+    if (!focusHeading) return;
+    const headings = Array.from(document.querySelectorAll<HTMLElement>(`[data-heading="${step}"]`));
+    headings.find((h) => h.offsetParent !== null)?.focus();
+  }
+
+  // slot_taken: back to step 1 without the heading focus; reload() focuses the status line holding the notice.
+  const details = initDetailsStep(
+    type,
+    root.dataset.name ?? '',
+    (notice) => {
+      setStep('time', false);
+      void time.reload(notice);
+    },
+    root.dataset.turnstileKey || undefined,
+  );
+  const time = initTimeStep(type, (slot, tz) => {
+    details.show(slot, tz);
+    setStep('details');
+  });
+  for (const button of Array.from(document.querySelectorAll('[data-change-time]'))) {
+    button.addEventListener('click', () => setStep('time'));
+  }
+</script>

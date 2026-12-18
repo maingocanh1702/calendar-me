@@ -1,0 +1,70 @@
+---
+// `/cancel?id=&token=` — guest self-service cancellation page.
+// The referrer meta sits in <head> before external requests so the cancel token never leaks in a Referer header.
+import Base from '../layouts/Base.astro';
+import { HOST } from '../data/meet';
+---
+
+<Base title="Cancel your call">
+  <meta slot="head" name="referrer" content="same-origin" />
+  <main class="cancel">
+    <!-- One live region for both lines (WCAG 4.1.3): un-hiding "failed" inside it is announced. -->
+    <div role="status">
+      <p class="status" data-view="loading">Loading…</p>
+      <p class="status" data-view="failed" hidden>Something went wrong. Please try again.</p>
+    </div>
+
+    <section class="cancel-view cancel-asking" data-view="asking" hidden>
+      <h1>Cancel this call?</h1>
+      <div class="summary cancel-summary">
+        <span class="summary-main" id="cancel-call"></span>
+        <span id="cancel-when"></span>
+        <span>With {HOST.name} on Google Meet</span>
+      </div>
+      <div class="field">
+        <label for="cancel-note">Note for {HOST.shortName} <span class="optional">(optional)</span></label>
+        <textarea class="input" id="cancel-note" rows="3"></textarea>
+      </div>
+      <div class="cancel-actions">
+        <p class="form-error" id="cancel-error" role="alert"></p>
+        <button type="button" class="btn-primary" id="cancel-send">Cancel the call</button>
+        <a class="cancel-keep" href={HOST.siteUrl}>Keep it</a>
+      </div>
+    </section>
+
+    <section class="cancel-view" data-view="cancelled" hidden>
+      <h1 tabindex="-1">Call cancelled</h1>
+      <p class="cancel-line">The invite has been removed from both calendars, and I’ve been told. Thanks for letting me know.</p>
+      <a class="btn-primary cancel-again" href="/">Book another time</a>
+    </section>
+
+    <section class="cancel-view" data-view="already" hidden>
+      <h1>Call cancelled</h1>
+      <p class="cancel-line">This call was already cancelled.</p>
+      <a class="btn-primary cancel-again" href="/">Book another time</a>
+    </section>
+
+    <section class="cancel-view" data-view="declined" hidden>
+      <h1 tabindex="-1">Nothing to cancel</h1>
+      <p class="cancel-line">This request was declined.</p>
+      <a class="btn-primary cancel-again" href="/">Book another time</a>
+    </section>
+
+    <section class="cancel-view" data-view="expired" hidden>
+      <h1 tabindex="-1">Nothing to cancel</h1>
+      <p class="cancel-line">This request expired.</p>
+      <a class="btn-primary cancel-again" href="/">Book another time</a>
+    </section>
+
+    <section class="cancel-view" data-view="invalid" hidden>
+      <h1 tabindex="-1">Link not valid</h1>
+      <p class="cancel-line">For help, email <a href={`mailto:${HOST.contactEmail}`}>{HOST.contactEmail}</a>.</p>
+    </section>
+  </main>
+</Base>
+
+<script>
+  import { initCancelPage } from '../client/cancel-page';
+
+  initCancelPage();
+</script>

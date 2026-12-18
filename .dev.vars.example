@@ -1,0 +1,16 @@
+# Optional: copy to .dev.vars to test real external services locally (gitignored; never commit it).
+# `npm run dev` already sets DEV_MODE=1 and swaps in local fakes (recording to the local `dev_outbox` table),
+# so local development works out of the box with zero secrets.
+# DEV_MODE only activates on localhost / 127.0.0.1 / [::1]. Never set DEV_MODE on the deployed Worker.
+DEV_MODE=1
+
+# Production secrets — set each with `npx wrangler secret put <NAME>` (see SETUP.md).
+GOOGLE_CLIENT_ID=replace-me
+GOOGLE_CLIENT_SECRET=replace-me
+GOOGLE_REFRESH_TOKEN=replace-me
+TELEGRAM_BOT_TOKEN=replace-me
+TELEGRAM_CHAT_ID=replace-me
+TELEGRAM_WEBHOOK_SECRET=replace-me
+RESEND_API_KEY=replace-me
+TURNSTILE_SECRET=replace-me
+IP_SALT=replace-me

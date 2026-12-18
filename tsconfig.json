@@ -1,0 +1,10 @@
+{
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": {
+    // Workers runtime types, no DOM lib: browser scripts that need DOM types get their own tsconfig.
+    "lib": ["ESNext"],
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-pool-workers/types"]
+  },
+  "include": [".astro/types.d.ts", "src", "test"],
+  "exclude": ["dist"]
+}

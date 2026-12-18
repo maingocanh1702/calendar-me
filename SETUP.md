@@ -1,0 +1,389 @@
+# Production Setup & Self-Hosting Guide
+
+This guide walks you through deploying your own instance of **Calendly Alternative** on Cloudflare Workers + D1, connecting **Google Calendar** (with either a **regular Gmail account** or a **custom-domain email like `hi@yourdomain.com`** without paying for Google Workspace), **Resend**, **Cloudflare Turnstile**, and **Telegram**.
+
+Everything here runs on free tiers for personal booking volume.
+
+> **Security note:** Never commit secrets, OAuth client JSON files, or `.dev.vars` to Git. All secrets are stored with `npx wrangler secret put`.
+
+---
+
+## Prerequisites
+
+- **Node.js `^20.19.0 || >=22.12.0`** and `npm` (`node -v` to verify).
+- A **Cloudflare account** (with your custom domain on Cloudflare DNS if you want `book.yourdomain.com`).
+- A **Google Cloud** account (free) to create an OAuth client for Google Calendar.
+- A **Resend** account (free tier) with a verified sending domain for `MAIL_FROM`.
+- A **Telegram** account to create a bot with `@BotFather`.
+- `curl` and `openssl` (pre-installed on macOS and most Linux distributions).
+- Make sure `npm run dev` is **stopped** before running `npm run google:auth` (both listen on `localhost:8787`).
+
+Install dependencies first:
+
+```sh
+npm ci
+npx wrangler --version
+```
+
+---
+
+## 1. Personalize Your Config
+
+1. Edit [`src/config.ts`](./src/config.ts):
+   - Set `host.name`, `host.shortName`, `host.monogram`, `host.contactEmail`, `host.siteUrl`, `host.siteLabel`.
+   - Set `host.timeZone` (any valid IANA time zone such as `America/New_York`, `Europe/London`, `Asia/Ho_Chi_Minh`, or `UTC`) and `host.timeZoneLabel` (e.g. `New York`, `London`, `Vietnam`, `UTC`).
+   - Adjust `languages`, `callTypes`, `schedule`, and `copy` as desired.
+2. Edit `[vars]` in [`wrangler.toml`](./wrangler.toml):
+   - `SITE_URL` — your public booking URL without a trailing slash (e.g. `https://book.yourdomain.com`).
+   - `HOST_NAME` — your display name used in the email `From:` header (`HOST_NAME <MAIL_FROM>`).
+   - `MAIL_FROM` — your verified Resend sender address (e.g. `hi@yourdomain.com`).
+   - `GOOGLE_CALENDAR_IDS` — configured in Step 4 below.
+
+---
+
+## 2. Log in to Cloudflare & Create the D1 Database
+
+```sh
+npx wrangler login
+npx wrangler whoami
+```
+
+If `whoami` lists multiple Cloudflare accounts, export the target account ID first:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID=<YOUR_ACCOUNT_ID>
+```
+
+Create the D1 database:
+
+```sh
+npx wrangler d1 create calendly-alternative
+```
+
+Copy the printed `database_id` (UUID) into `wrangler.toml` under `[[d1_databases]]`, replacing `00000000-0000-0000-0000-000000000000`. Keep `binding = "DB"` and `database_name = "calendly-alternative"`.
+
+Apply the SQL migrations to the remote database:
+
+```sh
+npx wrangler d1 migrations apply DB --remote
+```
+
+**Verify:**
+
+```sh
+npx wrangler d1 migrations list DB --remote
+npx wrangler d1 execute DB --remote --command "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+```
+
+You should see no unapplied migrations, and the tables `bookings`, `dev_outbox`, and `settings`.
+
+---
+
+## 3. Set Up Cloudflare Turnstile
+
+1. In the **Cloudflare Dashboard**, go to **Turnstile** → **Add widget**.
+2. Name it (e.g. `booking`), add your production hostname (e.g. `book.yourdomain.com`), and choose **Managed** mode.
+3. Copy both the **Site Key** (public) and the **Secret Key** (private).
+4. Configure the public **Site Key** using either method:
+   - **Option 1 (simplest):** replace `turnstileSiteKey` in [`src/config.ts`](./src/config.ts).
+   - **Option 2 (env/CI):** export `PUBLIC_TURNSTILE_SITE_KEY=<YOUR_SITE_KEY>` before running `npm run build` or `npx wrangler deploy`.
+5. Keep the **Secret Key** for Step 7 (`TURNSTILE_SECRET`).
+
+**Verify the real key is in the built output:**
+
+```sh
+npm run build
+grep -rl "1x00000000000000000000AA" dist
+grep -rl "<YOUR_SITE_KEY>" dist
+```
+
+The first `grep` must return nothing (test key gone); the second must match a file inside `dist/`.
+
+---
+
+## 4. Google Calendar Setup (Gmail or Custom Domain)
+
+This app supports **two ways** to connect Google Calendar. Pick the one that matches how you want invites to appear to your guests:
+
+| Setup | Calendar Invite Organizer | Busy Times Checked | Google Workspace Needed? |
+|---|---|---|---|
+| **Option A: Standard Gmail** | `you@gmail.com` | Your Gmail calendar (+ any calendars shared with it) | No |
+| **Option B: Custom-Domain Email** (e.g. `hi@yourdomain.com`) | `hi@yourdomain.com` | Both `hi@yourdomain.com` AND your personal Gmail (`you@gmail.com`) | **No (100% free)** |
+
+---
+
+### Option A — Standard Gmail (`you@gmail.com`)
+
+Fastest path if you are happy for Google Calendar invites to come from your `@gmail.com` address (while booking confirmation, decline, and expiry emails still come from `MAIL_FROM` via Resend).
+
+1. Keep `GOOGLE_CALENDAR_IDS = "primary"` in `wrangler.toml`.
+   - If you also want busy events from a secondary or work calendar to block slots, share that calendar with `you@gmail.com` (**See only free/busy**) and list its Calendar ID after `primary`, comma-separated:
+     ```toml
+     GOOGLE_CALENDAR_IDS = "primary,work@company.com"
+     ```
+   - To find a Calendar ID: open Google Calendar on the web → **Settings** → click the calendar under **Settings for my calendars** → **Integrate calendar** → **Calendar ID**.
+2. Proceed to **Step 4c (Create Google OAuth Credentials)** and sign in with `you@gmail.com` during `npm run google:auth`.
+
+---
+
+### Option B — Custom-Domain Organizer (`hi@yourdomain.com`) + Personal Gmail Busy Sync (No Google Workspace!)
+
+Use this if you want **every Google Calendar invite to show your custom domain email** (for example `hi@yourdomain.com`, just like `hi@maingocanh.com` on the live demo) **without paying for Google Workspace**, while still blocking slots whenever you are busy on your regular personal Gmail calendar.
+
+1. **Create a free Google Account using your custom-domain email:**
+   - Go to [accounts.google.com/signup](https://accounts.google.com/signup) (use a private/incognito window so you don't mix sessions).
+   - Click **"Use your existing email"** (or **"Use my current email address instead"**) and enter `hi@yourdomain.com`.
+   - Verify the confirmation code sent to your existing mailbox. Your email inbox stays completely untouched on your current mail host (Hostinger, Fastmail, iCloud+, Zoho, Cloudflare Email Routing, etc.) — this only creates a free Google Account identity for Google Calendar & Meet.
+2. **Initialize Google Calendar & test invite deliverability:**
+   - Visit [calendar.google.com](https://calendar.google.com) signed in as `hi@yourdomain.com` so Google initializes the `primary` calendar.
+   - Create a quick test event inviting a second mailbox you own, and send the invite.
+   - Verify that the invite lands in **Inbox** (not Spam) and shows `hi@yourdomain.com` as the organizer / `Reply-To`.
+3. **Share your personal Gmail calendar's free/busy with `hi@yourdomain.com`:**
+   - Open [calendar.google.com](https://calendar.google.com) signed in as your regular personal Gmail (`you@gmail.com`).
+   - Go to **Settings** → click your primary calendar under **Settings for my calendars** → **Share with specific people or groups** → **Add people and groups**.
+   - Enter `hi@yourdomain.com` and choose **"See only free/busy (hide details)"** → **Send**.
+   - Repeat for any other personal/work calendars whose busy events should block booking slots.
+4. **List both calendars in `wrangler.toml`:**
+   ```toml
+   GOOGLE_CALENDAR_IDS = "primary,you@gmail.com"
+   ```
+   - `primary` is `hi@yourdomain.com`'s calendar (where approved events + Google Meet links are created).
+   - `you@gmail.com` is read for free/busy only so personal events still block your availability.
+   - **Important:** Always keep `primary` in `GOOGLE_CALENDAR_IDS`, and verify that `hi@yourdomain.com` has at least free/busy access to every listed calendar. If Google returns an error for any listed calendar ID, `/api/slots` fails closed with HTTP `500` rather than offering double-booked times.
+5. Proceed to **Step 4c** below and sign in as **`hi@yourdomain.com`** when running `npm run google:auth`.
+
+> **Migrating later from Gmail to a custom-domain organizer?**
+> 1. Update `GOOGLE_CALENDAR_IDS = "primary,you@gmail.com"` in `wrangler.toml` and run `npx wrangler deploy` **first**.
+> 2. Run `npm run google:auth` signed in as `hi@yourdomain.com` (in a private window), then run `npx wrangler secret put GOOGLE_REFRESH_TOKEN`.
+> 3. Note: events created earlier under the old Gmail account remain on that old calendar; the Worker won't be able to delete them automatically (Google returns 404, which cancel treats as already deleted), so delete old pre-migration events manually if needed.
+
+---
+
+### 4c. Create Google Cloud OAuth Credentials & Get `GOOGLE_REFRESH_TOKEN`
+
+You can create the Google Cloud project under either Google account (your regular Gmail or your custom-domain Google account).
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create a new project (e.g. `booking-app`).
+2. Go to **APIs & Services → Library**, search for **Google Calendar API**, and click **Enable**.
+3. Go to **Google Auth Platform** (or **APIs & Services → OAuth consent screen**):
+   - User Type: **External**.
+   - App name: e.g. `Book a call`
+   - Privacy policy link: `https://book.yourdomain.com/privacy`
+   - Authorized domain: `yourdomain.com`
+   - Scopes: add both:
+     - `https://www.googleapis.com/auth/calendar.freebusy`
+     - `https://www.googleapis.com/auth/calendar.events`
+   - **Publish the app to Production** (under **Audience → Publish app**). You do **not** need to submit for Google verification because only you authorize the app, and you will simply click through Google's "unverified app" warning once. **Leaving the app in "Testing" makes refresh tokens expire after 7 days!**
+4. Go to **Clients → Create Client**:
+   - Application type: **Web application**.
+   - Authorized redirect URI:
+     ```text
+     http://localhost:8787/api/google/callback
+     ```
+   - Create and copy the **Client ID** and **Client Secret**.
+5. Run the included local OAuth helper (stop `npm run dev` first so port `8787` is free):
+
+```sh
+export GOOGLE_CLIENT_ID='<CLIENT_ID>'
+read -rs GOOGLE_CLIENT_SECRET && export GOOGLE_CLIENT_SECRET
+npm run google:auth
+```
+
+Paste the Client Secret at the silent prompt and press Enter. Open the printed URL in your browser:
+- Sign in with **`you@gmail.com`** (Option A) OR **`hi@yourdomain.com`** (Option B — use a private window to avoid picking the wrong Google session).
+- Click through the "Google hasn't verified this app" screen → **Continue**.
+- Make sure **both** calendar permission checkboxes are ticked (the script verifies both scopes were granted).
+- Copy the printed `Refresh token` for Step 7, then clear your shell variables:
+
+```sh
+unset GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET
+```
+
+---
+
+## 5. Set Up Resend (Transactional Guest Emails)
+
+The Worker sends three guest emails via the Resend HTTP API (`src/worker/lib/mail.ts`):
+- **Request received** (includes the private `/cancel` link)
+- **Request declined** (with your optional personal note)
+- **Request expired**
+
+1. Sign up at [resend.com](https://resend.com) and go to **Domains → Add Domain**.
+2. Add your domain (e.g. `yourdomain.com`) and add the DNS records (SPF/DKIM) in Cloudflare DNS until Resend shows **Verified**.
+   - Your existing mailbox (Hostinger, Fastmail, Gmail, etc.) stays untouched; only outgoing transactional mail goes through Resend.
+3. Go to **API Keys → Create API Key**, give it **Sending access** for your domain, and copy the key (`re_...`) for Step 7 (`RESEND_API_KEY`).
+4. Make sure `MAIL_FROM` in `wrangler.toml` uses that verified domain (e.g. `hi@yourdomain.com`).
+
+---
+
+## 6. Create Your Telegram Bot & Get Your Chat ID
+
+1. In Telegram, open **@BotFather**, send `/newbot`, follow the prompts, and copy the **Bot Token**.
+2. Open a **private chat** with your new bot and send `/start`.
+3. Fetch your numeric chat ID (run this **before** setting a webhook, because Telegram disables `getUpdates` once a webhook is active):
+
+```sh
+read -rs BOT_TOKEN && export BOT_TOKEN
+curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/getUpdates"
+```
+
+Find `"chat":{"id":<NUMBER>}` (and verify `"from":{"id":<NUMBER>}` is the same number). That number is your `TELEGRAM_CHAT_ID`. If `result` is empty, send another message to the bot and run `getUpdates` again.
+
+Generate a random webhook secret and keep it in your terminal until Step 9:
+
+```sh
+export WEBHOOK_SECRET=$(openssl rand -hex 32)
+```
+
+---
+
+## 7. Deploy Worker & Set Secrets
+
+Deploy once before attaching secrets so the Worker exists in Cloudflare:
+
+```sh
+npx wrangler deploy
+```
+
+Check health on the printed `workers.dev` URL:
+
+```sh
+curl -sS https://<YOUR_WORKER>.workers.dev/api/health
+```
+
+Expected: `{"ok":true}`.
+
+Now attach all **9 secrets** (paste each value when prompted; the two piped lines run automatically):
+
+| Secret | Value |
+|---|---|
+| `GOOGLE_CLIENT_ID` | Google OAuth Client ID (Step 4c) |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth Client Secret (Step 4c) |
+| `GOOGLE_REFRESH_TOKEN` | Refresh token from `npm run google:auth` (Step 4c) |
+| `TELEGRAM_BOT_TOKEN` | BotFather API token (Step 6) |
+| `TELEGRAM_CHAT_ID` | Your private Telegram user/chat numeric ID (Step 6) |
+| `TELEGRAM_WEBHOOK_SECRET` | `WEBHOOK_SECRET` from Step 6 |
+| `RESEND_API_KEY` | Resend API key with Sending access (Step 5) |
+| `TURNSTILE_SECRET` | Turnstile Secret Key (Step 3) |
+| `IP_SALT` | Random secret string for salting IP rate-limit hashes |
+
+```sh
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+npx wrangler secret put GOOGLE_REFRESH_TOKEN
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_CHAT_ID
+printf %s "$WEBHOOK_SECRET" | npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put TURNSTILE_SECRET
+openssl rand -hex 32 | tr -d '\n' | npx wrangler secret put IP_SALT
+```
+
+**Verify:**
+
+```sh
+npx wrangler secret list
+```
+
+Confirm all 9 secret names appear, and **`DEV_MODE` is NOT present** (never set `DEV_MODE` in production — the cron job uses `DEV_MODE=1` to switch to fakes).
+
+---
+
+## 8. Attach Your Custom Domain
+
+In the Cloudflare Dashboard:
+- **Workers & Pages** → `calendly-alternative` → **Settings** → **Domains & Routes** → **Add** → **Custom domain** → enter `book.yourdomain.com`.
+
+Or via CLI:
+
+```sh
+npx wrangler deploy --domain book.yourdomain.com
+```
+
+**Verify:**
+
+```sh
+curl -sS https://book.yourdomain.com/api/health
+curl -sSL -o /dev/null -w "%{http_code}\n" https://book.yourdomain.com/privacy
+```
+
+Expected: `{"ok":true}` and `200`.
+
+---
+
+## 9. Register the Telegram Webhook & `/notice` Command
+
+Run this after your custom domain is live:
+
+```sh
+curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
+  --data-urlencode "url=https://book.yourdomain.com/api/telegram" \
+  --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
+  --data-urlencode 'allowed_updates=["message","callback_query"]'
+
+curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
+```
+
+Optional — register `/notice` in Telegram's slash-command menu:
+
+```sh
+curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands" \
+  --data-urlencode 'commands=[{"command":"notice","description":"Set the minimum booking notice"}]'
+```
+
+Clear your temporary shell variables after verifying:
+
+```sh
+unset BOT_TOKEN WEBHOOK_SECRET
+```
+
+---
+
+## 10. End-to-End Smoke Checks
+
+Open a second terminal to watch live logs (only error class names and public IDs are logged):
+
+```sh
+npx wrangler tail --format pretty
+```
+
+1. **Webhook rejects unauthorized requests (`403`):**
+   ```sh
+   curl -sS -o /dev/null -w "%{http_code}\n" -X POST https://book.yourdomain.com/api/telegram -d '{}'
+   ```
+2. **Slots endpoint queries Google Calendar (`200`):**
+   ```sh
+   D=$(date -v+3d +%F 2>/dev/null || date -d '+3 days' +%F)
+   curl -sS "https://book.yourdomain.com/api/slots?type=30&from=${D}&to=${D}"
+   ```
+3. **Busy sync check:** Create a temporary "TEST busy" event on each calendar listed in `GOOGLE_CALENDAR_IDS` on day `D`, re-run the `/api/slots` check, verify overlapping slots (±15 min buffer) disappear, then delete the test events.
+4. **Full booking lifecycle:**
+   - Submit a test booking on `https://book.yourdomain.com/` using a secondary email address.
+   - Verify you receive the Telegram request card AND the guest receives the Resend "request received" email with a `/cancel` link.
+   - Tap **Approve** in Telegram → verify the Google Calendar event with a Meet link is created and the invite arrives from the expected organizer (`you@gmail.com` or `hi@yourdomain.com`).
+   - Open the `/cancel` link from the guest email and cancel → verify the event is removed from Google Calendar and Telegram notifies you.
+   - Test `/notice` in Telegram → verify the interactive `1h / 6h / 12h / 24h` menu updates `/api/slots` immediately.
+5. **Cron check:** At the next 15-minute boundary (`:00`, `:15`, `:30`, `:45`), `wrangler tail` logs `cron: 0 expired, 0 notices retried`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely Cause & Fix |
+|---|---|
+| Booking returns `403` ("The spam check failed") | Turnstile site key in `src/config.ts` / `PUBLIC_TURNSTILE_SITE_KEY` is still the test key, doesn't match `TURNSTILE_SECRET`, or the hostname isn't allowed on the Turnstile widget. Fix and redeploy. |
+| `/api/slots` returns `500` (`GoogleAuthError` in logs) | Missing `GOOGLE_*` secret, revoked app access, or OAuth consent screen still in "Testing" (7-day token expiry). Check `npx wrangler secret list`, publish OAuth app to Production, and re-run `npm run google:auth` + `npx wrangler secret put GOOGLE_REFRESH_TOKEN`. |
+| `/api/slots` returns `500` (`GoogleError` in logs) | One of the IDs in `GOOGLE_CALENDAR_IDS` is misspelled or not shared (free/busy) with the Google account you authorized in `google:auth`. |
+| No Telegram notification arrives | Check `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. The 15-minute cron automatically retries unsent Telegram notifications. |
+| Telegram buttons do nothing | Run `getWebhookInfo`. A `403` error means `TELEGRAM_WEBHOOK_SECRET` doesn't match the webhook's `secret_token`. No error usually means `TELEGRAM_CHAT_ID` doesn't match your private user/chat ID. |
+| Guest receives no email (`MailError` in logs) | Check Resend Dashboard → Logs: `401/403` = invalid `RESEND_API_KEY`; `422` = `MAIL_FROM` domain not verified in Resend. |
+
+---
+
+## Operations & Known Limits
+
+- **Redeploying:** Any change to `src/config.ts`, `wrangler.toml` `[vars]`, or code requires `npx wrangler deploy`. Secret updates via `npx wrangler secret put` take effect immediately.
+- **Rollback:** Run `npx wrangler deployments list`, then `npx wrangler rollback <VERSION_ID>`.
+- **Cron latency:** Pending requests expire within up to 15 minutes of `expires_at` (`*/15 * * * *`).
+- **Rate limits:** Bookings are capped at 3 requests / 10 minutes and 12 requests / 24 hours per salted IP hash (`src/worker/lib/db.ts`). `/api/slots` is unthrottled by default; add a Cloudflare WAF rate-limiting rule if you expect heavy traffic.
+- **Row retention:** Old completed/cancelled rows remain in D1 until pruned. You can periodically run a `wrangler d1 execute` cleanup query or add a cleanup step in `src/worker/scheduled.ts`.

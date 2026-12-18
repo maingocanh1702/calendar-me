@@ -1,0 +1,46 @@
+---
+// `/done` — confirmation screen after submitting a request.
+// Built with neutral text; the script hydrates the booking summary from sessionStorage when present.
+import Base from '../layouts/Base.astro';
+import { doneView } from '../client/booking-form-rules';
+import { HOST } from '../data/meet';
+
+const neutral = doneView(null);
+---
+
+<Base title="Request sent">
+  <main class="done">
+    <div class="done-icon">
+      <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5" /></svg>
+    </div>
+    <div class="done-head">
+      <h1>Request sent</h1>
+      <p class="lead" id="done-thanks">{neutral.thanks}</p>
+    </div>
+    <div class="done-card">
+      <div class="done-row" id="done-call-row" hidden>
+        <span class="done-key">Call</span>
+        <span class="done-value" id="done-call"></span>
+      </div>
+      <div class="done-row" id="done-when-row" hidden>
+        <span class="done-key">When</span>
+        <span class="done-value"><span id="done-when"></span><br /><span class="done-zone" id="done-zone"></span></span>
+      </div>
+      <div class="done-row">
+        <span class="done-key">Status</span>
+        <span class="done-status"><span class="dot" aria-hidden="true"></span>Waiting for approval</span>
+      </div>
+    </div>
+    <ol class="done-steps">
+      <li><span class="done-step">Now</span><span id="done-now">{neutral.now}</span></li>
+      <li><span class="done-step">Next</span><span>If I approve, you get a Google Calendar invite with the Meet link. If not, you get an email.</span></li>
+    </ol>
+    <p class="done-foot">Plans changed? Cancel with the link in that email. <a href={HOST.siteUrl}>Back to {HOST.siteLabel}</a></p>
+  </main>
+</Base>
+
+<script>
+  import { initDonePage } from '../client/done-page';
+
+  initDonePage();
+</script>
