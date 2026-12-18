@@ -2,14 +2,28 @@
 // `/` — choose a call type. All copy, host info, and call types come from `src/config.ts`.
 import Base from '../layouts/Base.astro';
 import { CALL_TYPES, HOST, PAGE_COPY } from '../data/meet';
+
+const mobileLead = (PAGE_COPY as { leadMobile?: string }).leadMobile?.trim();
+const hasDistinctMobileLead = Boolean(mobileLead && mobileLead !== PAGE_COPY.lead);
 ---
 
 <Base title={`Book a call with ${HOST.shortName}`} embeddable>
   <main class="home">
     <div class="home-lead">
-      <p class="eyebrow">{PAGE_COPY.eyebrow}</p>
+      <p class="eyebrow desk-only">{PAGE_COPY.eyebrow}</p>
       <h1>{PAGE_COPY.headline}</h1>
-      <p class="lead">{PAGE_COPY.lead}</p>
+      <p class="lead">
+        {
+          hasDistinctMobileLead ? (
+            <>
+              <span class="desk-only">{PAGE_COPY.lead}</span>
+              <span class="mobile-only">{mobileLead}</span>
+            </>
+          ) : (
+            PAGE_COPY.lead
+          )
+        }
+      </p>
     </div>
     <div class="cards">
       {
@@ -18,7 +32,7 @@ import { CALL_TYPES, HOST, PAGE_COPY } from '../data/meet';
             <span class={`badge ${call.badge}`}>{call.minutes} min</span>
             <span class="card-title">{call.name}</span>
             <span class="card-blurb">{call.blurb}</span>
-            <span class="card-meta">
+            <span class="card-meta desk-only">
               <span>
                 <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2" /><path d="M16 10l5-3v10l-5-3" /></svg>
                 Google Meet
@@ -36,6 +50,16 @@ import { CALL_TYPES, HOST, PAGE_COPY } from '../data/meet';
         ))
       }
     </div>
+    <p class="cards-meta-strip mobile-only">
+      <span>
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2" /><path d="M16 10l5-3v10l-5-3" /></svg>
+        Google Meet
+      </span>
+      <span>
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8 12l3 3 5-6" /></svg>
+        Approved by me
+      </span>
+    </p>
     <section class="reasons">
       <div class="reason reason-good">
         <h2>{PAGE_COPY.goodReasonsTitle}</h2>

@@ -12,6 +12,10 @@ const testAssets = resolve('.wrangler/test-assets');
 mkdirSync(testAssets, { recursive: true });
 
 export default defineConfig({
+  test: {
+    // Allow `?raw` CSS contract tests (e.g. ui-home-mobile.test.ts) without stubbing `.css?raw` to "".
+    css: { include: [/\.css\?raw$/] },
+  },
   plugins: [
     cloudflareTest(async () => ({
       wrangler: { configPath: './wrangler.toml' },

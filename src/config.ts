@@ -152,6 +152,8 @@ export const SITE_CONFIG = {
     eyebrow: 'Book a call',
     headline: 'Let’s find a time to talk',
     lead: 'Pick a call length below, choose a time that works for you, and share a short note on what you’d like to chat about. I review every request myself and reply within 24 hours.',
+    /** Optional shorter lead shown on phones (≤ 640px) so both call cards fit above the fold. Leave empty to reuse `lead`. */
+    leadMobile: 'Pick a call below and share a short note — not work consulting. I review every request myself and reply within 24 hours.',
     goodReasonsTitle: 'Good reasons to book',
     goodReasons: [
       'Swapping stories about building products or startups',

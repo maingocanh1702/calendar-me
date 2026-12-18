@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.1.2] - 2026-12-18
+
+### Added
+
+- **Compact Above-the-Fold Mobile Landing Page (`/`):**
+  - On phones (`≤ 640px`), both call cards, a shared `Google Meet · Approved by me` metadata strip, and the top of `Good reasons to book` now fit cleanly above the fold with zero new client JS and zero desktop (`> 640px`) layout changes.
+  - Added optional `SITE_CONFIG.copy.leadMobile` in `src/config.ts` so hosts can customize a concise mobile intro (or leave it empty to reuse the desktop `lead`).
+  - Uses a wrapping flex row for mobile `.card` items, scoped `body:has(> .home)` header compaction with `≥ 44px` touch targets, complementary `@media not all and (max-width: 640px)` visibility for fractional viewport widths, safe 200% text-zoom wrapping, and mobile `?embed=1` spacing overrides.
+  - Added 13 contract & regression tests in `test/ui-home-mobile.test.ts`.
+
 ## [v2.1.1] - 2026-12-18
 
 ### Added
