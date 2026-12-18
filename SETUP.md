@@ -418,6 +418,26 @@ npx wrangler tail --format pretty
 
 ---
 
+## 11. Optional: Enable Auto-Deploy on Merge (GitHub Actions)
+
+This repo includes an opt-in deploy workflow at [`.github/workflows/deploy.yml`](./.github/workflows/deploy.yml). Until you configure Cloudflare secrets in GitHub, pushes to `main` skip deployment cleanly.
+
+Once enabled, every merge to `main` (and any manual **Run workflow** click) runs sequentially with concurrency protection: `npm ci` → `typecheck` → `test` → `wrangler d1 migrations apply DB --remote` → `wrangler deploy` → post-deploy `/api/health` and CSP smoke checks.
+
+1. **Create a scoped Cloudflare API Token** (*Cloudflare Dashboard → My Profile → API Tokens → Create Token → Create Custom Token*):
+   - `Account` → **Workers Scripts: Edit**
+   - `Account` → **D1: Edit**
+   - `Account` → **Account Settings: Read**
+   - Account Resources: Include → your Cloudflare account.
+2. **Copy your Cloudflare Account ID** (from the Cloudflare Dashboard sidebar or `npx wrangler whoami`).
+3. **Add two Repository Secrets** in your GitHub fork (*Settings → Secrets and variables → Actions → Secrets*):
+   - `CLOUDFLARE_API_TOKEN` — the custom token from step 1
+   - `CLOUDFLARE_ACCOUNT_ID` — your 32-character Account ID from step 2
+4. *(Optional)* If you chose **Option 2** for Turnstile in Step 3 instead of hardcoding `turnstileSiteKey` in `src/config.ts`, add a Repository Variable under *Settings → Secrets and variables → Actions → Variables*:
+   - `PUBLIC_TURNSTILE_SITE_KEY` — your public Turnstile Site Key
+
+---
+
 ## Troubleshooting
 
 | Symptom | Likely Cause & Fix |

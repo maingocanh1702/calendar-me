@@ -164,6 +164,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 4. Configuring **Resend** for transactional emails from your domain
 5. Creating a **Telegram bot** and registering its webhook + all 13 slash commands
 6. Attaching all **10 Wrangler secrets** (including `MANAGE_TOKEN_SECRET`), binding a custom domain (e.g. `book.yourdomain.com`), and running end-to-end verification checks
+7. *(Optional)* Enabling **GitHub Actions auto-deploy** on merge to `main` (typecheck + tests + remote D1 migrations + deploy + post-deploy smoke checks) by adding `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repository secrets
 
 ---
 
@@ -184,6 +185,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 ## Project Structure
 
 ```text
+├── .github/workflows/           # CI verification (ci.yml) & opt-in auto-deploy (deploy.yml)
 ├── docs/screenshots/            # Mobile booking UI screenshots used in README
 ├── migrations/                  # D1 SQLite migrations (0001–0006: bookings, dev_outbox, settings, date_overrides, invite_links)
 ├── public/                      # Static favicon.svg and Cloudflare _headers (CSP frame-ancestors)

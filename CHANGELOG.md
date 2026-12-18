@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.1.1] - 2026-12-18
+
+### Added
+
+- **Opt-In GitHub Actions Auto-Deploy (`.github/workflows/deploy.yml`):**
+  - Automatically runs `npm ci`, `typecheck`, full Vitest suite, `npx wrangler d1 migrations apply DB --remote`, `npx wrangler deploy`, and post-deploy `/api/health` + CSP `frame-ancestors` smoke checks on every push/merge to `main` (and via manual `workflow_dispatch`), serialized under `concurrency: deploy-production`.
+  - Gracefully skips on `push` when `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` repository secrets are not configured (and supports optional `vars.PUBLIC_TURNSTILE_SITE_KEY`).
+  - Documented setup instructions in `SETUP.md` (Step 11) and `README.md`.
+
 ## [v2.1.0] - 2026-12-18
 
 ### Added
