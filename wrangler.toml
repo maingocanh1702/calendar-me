@@ -1,6 +1,6 @@
 # Single Cloudflare Worker serving the static Astro booking site, /api/* routes,
 # D1 database, and a 15-minute expiry/retry cron trigger.
-name = "calendly-alternative"
+name = "calendar-me"
 main = "src/worker/index.ts"
 compatibility_date = "2026-04-26"
 compatibility_flags = ["nodejs_compat"]
@@ -17,8 +17,8 @@ run_worker_first = ["/api/*"]
 
 [[d1_databases]]
 binding = "DB"
-database_name = "calendly-alternative"
-# Placeholder for local dev. Run `npx wrangler d1 create calendly-alternative` and paste your real database_id here.
+database_name = "calendar-me"
+# Placeholder for local dev. Run `npx wrangler d1 create calendar-me` and paste your real database_id here.
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 

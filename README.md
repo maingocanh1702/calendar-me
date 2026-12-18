@@ -1,9 +1,9 @@
-# Calendly Alternative
+# Calendar Me
 
-[![CI](https://github.com/maingocanh1702/calendly-alternative/actions/workflows/ci.yml/badge.svg)](https://github.com/maingocanh1702/calendly-alternative/actions/workflows/ci.yml)
+[![CI](https://github.com/maingocanh1702/calendar-me/actions/workflows/ci.yml/badge.svg)](https://github.com/maingocanh1702/calendar-me/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-A fast, approval-first, self-hosted Calendly alternative running on a **single Cloudflare Worker + D1** — no monthly SaaS fees, no backend server to maintain, and no Google Workspace required even if you want Google Calendar invites sent from your own custom domain (like `hi@yourdomain.com`).
+**Calendar Me** is a fast, approval-first, self-hosted **Calendly alternative** running on a **single Cloudflare Worker + D1** — giving you personal call scheduling, multi-calendar sync, automatic Google Meet links, direct self-service rescheduling, and a Telegram host console with **$0/month** SaaS fees, no backend server to maintain, and no Google Workspace required even if you want Google Calendar invites sent from your own custom domain (like `hi@yourdomain.com`).
 
 > **Live demo:** [meets.maingocanh.com](https://meets.maingocanh.com)
 
@@ -89,7 +89,7 @@ For personal and indie booking volume, the entire stack runs for **$0/month** on
 
 | Option | Monthly | Annual | What You Get / Avoid |
 |---|---|---|---|
-| **Calendly Alternative (this repo)** | **$0** | **$0** *(~$10–$15/yr w/ domain)* | Multiple call types, multi-calendar sync, custom-domain invites (no Google Workspace), Telegram approval & ops, direct reschedule, single-use/VIP links, iframe embed, zero vendor branding |
+| **Calendar Me (this repo)** | **$0** | **$0** *(~$10–$15/yr w/ domain)* | Multiple call types, multi-calendar sync, custom-domain invites (no Google Workspace), Telegram approval & ops, direct reschedule, single-use/VIP links, iframe embed, zero vendor branding |
 | **Calendly Standard** | $10–$12/mo | **$120–$144/yr** | Required for multiple event types, multiple calendars, removing Calendly branding, and reminders |
 | **Calendly Teams** | $16–$20/mo | **$192–$240/yr** | Per seat |
 | **+ Google Workspace Starter** *(if desired)* | +$7–$8.40/mo | **+$84–$101/yr** | Avoided with [Option B in SETUP.md](./SETUP.md#4-google-calendar-setup-gmail-or-custom-domain) (free custom-domain Google Account + Gmail busy sync) |
@@ -121,8 +121,8 @@ flowchart LR
 Requires **Node.js `^20.19.0 || >=22.12.0`** and npm. No API keys or external accounts are needed to run locally.
 
 ```bash
-git clone https://github.com/maingocanh1702/calendly-alternative.git
-cd calendly-alternative
+git clone https://github.com/maingocanh1702/calendar-me.git
+cd calendar-me
 npm ci
 npm run dev
 ```

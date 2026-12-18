@@ -1,14 +1,15 @@
 {
-  "name": "calendly-alternative",
-  "version": "2.1.2",
-  "description": "Free, self-hosted Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram approval, and Resend email.",
+  "name": "calendar-me",
+  "version": "2.1.3",
+  "description": "Calendar Me — a free, self-hosted, approval-first Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram ops, and Resend email.",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/maingocanh1702/calendly-alternative.git"
+    "url": "https://github.com/maingocanh1702/calendar-me.git"
   },
   "keywords": [
+    "calendar-me",
     "calendly-alternative",
     "scheduling",
     "booking",

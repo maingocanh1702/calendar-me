@@ -1,6 +1,6 @@
 # Production Setup & Self-Hosting Guide
 
-This guide walks you through deploying your own instance of **Calendly Alternative** on Cloudflare Workers + D1, connecting **Google Calendar** (with either a **regular Gmail account** or a **custom-domain email like `hi@yourdomain.com`** without paying for Google Workspace), **Resend**, **Cloudflare Turnstile**, and **Telegram**.
+This guide walks you through deploying your own instance of **Calendar Me** (a free, self-hosted Calendly alternative) on Cloudflare Workers + D1, connecting **Google Calendar** (with either a **regular Gmail account** or a **custom-domain email like `hi@yourdomain.com`** without paying for Google Workspace), **Resend**, **Cloudflare Turnstile**, and **Telegram**.
 
 Everything here runs on free tiers for personal booking volume.
 
@@ -61,10 +61,10 @@ export CLOUDFLARE_ACCOUNT_ID=<YOUR_ACCOUNT_ID>
 Create the D1 database:
 
 ```sh
-npx wrangler d1 create calendly-alternative
+npx wrangler d1 create calendar-me
 ```
 
-Copy the printed `database_id` (UUID) into `wrangler.toml` under `[[d1_databases]]`, replacing `00000000-0000-0000-0000-000000000000`. Keep `binding = "DB"` and `database_name = "calendly-alternative"`.
+Copy the printed `database_id` (UUID) into `wrangler.toml` under `[[d1_databases]]`, replacing `00000000-0000-0000-0000-000000000000`. Keep `binding = "DB"` and `database_name = "calendar-me"`.
 
 Apply the SQL migrations to the remote database:
 
@@ -301,7 +301,7 @@ Confirm all 10 secret names appear, and **`DEV_MODE` is NOT present** (never set
 ## 8. Attach Your Custom Domain
 
 In the Cloudflare Dashboard:
-- **Workers & Pages** → `calendly-alternative` → **Settings** → **Domains & Routes** → **Add** → **Custom domain** → enter `book.yourdomain.com`.
+- **Workers & Pages** → `calendar-me` → **Settings** → **Domains & Routes** → **Add** → **Custom domain** → enter `book.yourdomain.com`.
 
 Or via CLI:
 
