@@ -147,6 +147,10 @@ export const SITE_CONFIG = {
     expiryRemindMinAgeHours: 1,
     /** Default local host hour (0..23) to send the optional Morning Agenda Telegram digest. */
     defaultDigestHour: 8,
+    /** Default Quiet Hours start in host time, minutes after midnight (23:00 = 1380; opt-in via `/quiet`). */
+    defaultQuietStartMin: 23 * 60,
+    /** Default Quiet Hours end in host time, minutes after midnight (07:30 = 450; opt-in via `/quiet`). */
+    defaultQuietEndMin: 7 * 60 + 30,
     /** Days after end/decision before the cron automatically purges old rows from D1. */
     retentionDays: 90,
     /** Default lifetime of newly created single-use Telegram `/link` invites, in days. */

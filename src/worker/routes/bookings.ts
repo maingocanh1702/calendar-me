@@ -42,8 +42,9 @@ import {
   sha256Hex,
   verifyTurnstile,
 } from '../lib/security';
-import { getHostSettings, type HostSettings } from '../lib/settings';
+import { getBookingFlowSettings, isInQuietHours, type HostSettings } from '../lib/settings';
 import { SlotsInputError } from '../lib/slots';
+import { refreshPinnedStatusBar } from '../lib/pinned-status';
 import { telegramFor } from '../lib/telegram';
 import { MINUTE_MS } from '../lib/time';
 import { resolveInviteLink } from './invite';
@@ -220,22 +221,41 @@ function inviteRefusal(error: 'not_found' | 'link_revoked' | 'link_expired' | 'l
   return refuse(410, error);
 }
 
-async function afterInsert(env: Env, request: Request, dev: boolean, row: BookingRow, cancelToken: string): Promise<void> {
+async function afterInsert(
+  env: Env,
+  request: Request,
+  dev: boolean,
+  row: BookingRow,
+  cancelToken: string,
+  silent: boolean,
+  pinnedMsgId: number | null,
+): Promise<void> {
   const report = (what: string) => (error: unknown) =>
     console.error(`booking ${row.public_id}: ${what} failed (${errorName(error)})`);
   const { cancelUrl, rescheduleUrl } = manageUrlsFor(env.SITE_URL, row.public_id, cancelToken);
   const send = dev ? sendDevMail : sendMail;
   const mail = async () => send(env, { to: row.guest_email, ...receivedEmail(row, cancelUrl, rescheduleUrl) });
+  const tg = telegramFor(env, request);
   await Promise.all([
-    telegramFor(env, request).notifyNew(env, row).catch(report('telegram notice')),
+    tg.notifyNew(env, row, { silent }).catch(report('telegram notice')),
     mail().catch(report('received email')),
   ]);
+  await refreshPinnedStatusBar(env, tg, Date.now(), pinnedMsgId);
 }
 
-async function afterVipConfirmed(env: Env, request: Request, row: BookingRow, label: string): Promise<void> {
-  await telegramFor(env, request)
-    .notifyVipConfirmed(env, row, label)
+async function afterVipConfirmed(
+  env: Env,
+  request: Request,
+  row: BookingRow,
+  label: string,
+  silent: boolean,
+  pinnedMsgId: number | null,
+): Promise<void> {
+  const tg = telegramFor(env, request);
+  await tg
+    .notifyVipConfirmed(env, row, label, { silent })
     .catch((error: unknown) => console.error(`booking ${row.public_id}: telegram vip notice failed (${errorName(error)})`));
+  await refreshPinnedStatusBar(env, tg, Date.now(), pinnedMsgId);
 }
 
 export async function handleBookings(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
@@ -280,7 +300,9 @@ export async function handleBookings(request: Request, env: Env, ctx?: Execution
     invite = { row: resolved.invite, customWindows: resolved.customWindows };
   }
 
-  const settings = await getHostSettings(env.DB);
+  const flowSettings = await getBookingFlowSettings(env.DB, now);
+  const settings = flowSettings.host;
+  const silentNotice = isInQuietHours(flowSettings.quiet, now);
   if (settings.paused) return refusePaused(env);
   if (!(await isOffered(env, request, fields, now, settings, invite))) return refuse(409, 'slot_taken');
 
@@ -362,7 +384,7 @@ export async function handleBookings(request: Request, env: Env, ctx?: Execution
       });
 
       if (confirmed) {
-        const effects = afterVipConfirmed(env, request, confirmed, invite.row.label);
+        const effects = afterVipConfirmed(env, request, confirmed, invite.row.label, silentNotice, flowSettings.pinnedMsgId);
         if (ctx) ctx.waitUntil(effects);
         else await effects;
         return json({ status: 'confirmed', publicId: confirmed.public_id }, 201);
@@ -377,7 +399,7 @@ export async function handleBookings(request: Request, env: Env, ctx?: Execution
   }
 
   const pendingRow = row.decided_at === null ? row : { ...row, decided_at: null };
-  const effects = afterInsert(env, request, dev, pendingRow, cancelToken);
+  const effects = afterInsert(env, request, dev, pendingRow, cancelToken, silentNotice, flowSettings.pinnedMsgId);
   if (ctx) ctx.waitUntil(effects);
   else await effects;
   return json({ status: 'pending', publicId: row.public_id, replyMinutes: replyMinutes(row) }, 201);

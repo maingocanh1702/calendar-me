@@ -31,6 +31,7 @@ import { sendMail as sendDevMail } from '../lib/mail.fake';
 import { clean, errorName, manageUrlsFor, readBodyText, sameOrigin } from '../lib/security';
 import { getHostSettings } from '../lib/settings';
 import { SlotsInputError, validateRangeBounds } from '../lib/slots';
+import { refreshPinnedStatusBar } from '../lib/pinned-status';
 import { hostSlot, telegramFor } from '../lib/telegram';
 import { MINUTE_MS } from '../lib/time';
 import { authorised } from './cancel';
@@ -227,11 +228,14 @@ async function notifyPendingMoved(
     tasks.push(
       (async () => {
         await attempt(updated.public_id, 'telegram edit', () => tg.editPending(env, updated));
-        await attempt(updated.public_id, 'telegram notice', () => tg.sendText(env, replyLine, updated.tg_message_id!));
+        await attempt(updated.public_id, 'telegram notice', () =>
+          tg.sendText(env, replyLine, updated.tg_message_id!, { honorQuietHours: true }),
+        );
       })(),
     );
   }
   await Promise.all(tasks);
+  await refreshPinnedStatusBar(env, tg, Date.now());
 }
 
 async function notifyConfirmedMoved(
@@ -250,8 +254,9 @@ async function notifyConfirmedMoved(
     tg.editStatus(env, updated, 'confirmed', 'Rescheduled by the guest.'),
   );
   await attempt(updated.public_id, 'telegram notice', () =>
-    tg.sendText(env, replyLine, updated.tg_message_id ?? undefined),
+    tg.sendText(env, replyLine, updated.tg_message_id ?? undefined, { honorQuietHours: true }),
   );
+  await refreshPinnedStatusBar(env, tg, Date.now());
 }
 
 /** POST /api/reschedule { id, token, start, tz, note? }: moves a pending or confirmed booking to a new open slot. */

@@ -11,14 +11,14 @@
 import {
   EXPIRY_REMIND_MIN_AGE_MS,
   EXPIRY_REMIND_WINDOW_MS,
+  GCAL_ALERT_COOLDOWN_MS,
   HOST_TIME_ZONE,
   PRECALL_WINDOW_MS,
   RETENTION_MS,
 } from '../data/meet';
-import { expandBusyOccurrences, formatBusySummaryLine } from './lib/busy-rules';
+import { expandBusyOccurrences } from './lib/busy-rules';
 import {
   CLAIM_MS,
-  cancelConfirmedFromCalendar,
   claimDecision,
   claimExpiryReminder,
   claimHostBrief,
@@ -26,7 +26,6 @@ import {
   expireDue,
   listAllActiveBusyBlocks,
   listUpcomingBookings,
-  markActiveBusyBlockRemovedFromCalendar,
   pruneExpiredBusyDrafts,
   pruneExpiredHostCancelDrafts,
   pruneOldBookings,
@@ -37,39 +36,48 @@ import {
   pruneStaleConfirmedBookingLocks,
   releaseDecision,
   unsentPending,
-  upcomingConfirmedForReconcile,
   upcomingExpiringPending,
   upcomingForBrief,
   type BookingRow,
 } from './lib/db';
 import type { Env } from './lib/env';
-import { getEventPresence, GoogleAuthError, GoogleError } from './lib/google';
-import { getEventPresence as getDevEventPresence } from './lib/google.fake';
 import { expiredEmail, sendMail } from './lib/mail';
 import { sendMail as sendDevMail } from './lib/mail.fake';
+import { refreshPinnedStatusBar } from './lib/pinned-status';
+import { RECONCILE_CAP, reconcileGoogleCalendar } from './lib/reconcile';
 import { errorName } from './lib/security';
-import { claimMorningDigest, readDigestSettings } from './lib/settings';
+import {
+  autoResumeExpiredPause,
+  bumpGcalConsecFails,
+  claimGcalAlertSend,
+  claimMorningDigest,
+  clearGcalAlertIfActive,
+  getHostSettings,
+  getPauseUntilUtc,
+  readDigestSettings,
+  recordCronSuccess,
+} from './lib/settings';
 import {
   devTelegram,
   editBusyClosed,
+  editMarkup,
   editStatus,
   notifyNew,
+  pinMessage,
   sendExpiryReminder,
+  sendMarkup,
   sendMorningAgenda,
   sendPreCallBrief,
+  sendText,
 } from './lib/telegram';
-import { formatInZone, MINUTE_MS } from './lib/time';
+import { formatInZone } from './lib/time';
 import { hostDayBounds } from './routes/slots';
+
+export { RECONCILE_CAP };
 
 // Technical lane constants (P14), not booking rules (C3).
 export const RUN_CAP = 50; // rows per run, expiry first
 const RETRY_AFTER_MS = 60_000; // a younger request can still be in its own first send (bookings.ts afterInsert)
-// Cap Google Calendar reconciliation GETs per 15-min cron tick well below Cloudflare Workers' 50-subrequest budget
-// (15 GET + at most 15 Telegram edits = 30 worst-case subrequests, leaving headroom for expiry/briefs/digest).
-export const RECONCILE_CAP = 15;
-const BOOKING_RECONCILE_CAP = 10;
-const RECONCILE_SLOT_MS = 15 * MINUTE_MS;
-const RECONCILE_MAX_CONSECUTIVE_ERRORS = 2;
 
 // One step for one row, in its own catch. Logged: the public id and the error class only (P14).
 async function attempt(row: BookingRow, what: string, step: () => Promise<void>) {
@@ -86,11 +94,32 @@ export async function runCron(env: Env): Promise<void> {
   const dev = env.DEV_MODE === '1';
   const tg = dev
     ? devTelegram
-    : { notifyNew, editStatus, editBusyClosed, sendPreCallBrief, sendExpiryReminder, sendMorningAgenda };
+    : {
+        notifyNew,
+        editStatus,
+        editBusyClosed,
+        sendText,
+        sendMarkup,
+        editMarkup,
+        pinMessage,
+        sendPreCallBrief,
+        sendExpiryReminder,
+        sendMorningAgenda,
+      };
   const tgReady = Boolean(env.TELEGRAM_CHAT_ID && (dev || env.TELEGRAM_BOT_TOKEN));
-  const googleReady = dev || Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GOOGLE_REFRESH_TOKEN);
-  const checkEventPresence = dev ? getDevEventPresence : getEventPresence;
   const send = dev ? sendDevMail : sendMail;
+
+  // (a0) DD-49: Auto-resume expired timed pause once and notify host.
+  try {
+    const autoResumed = await autoResumeExpiredPause(env.DB, now);
+    if (autoResumed && tgReady) {
+      await tg.sendText(env, 'Bookings reopened automatically (scheduled pause ended).', undefined, {
+        honorQuietHours: true,
+      });
+    }
+  } catch (error) {
+    console.error(`cron: auto-resume pause failed (${errorName(error)})`);
+  }
 
   // (a) P12: the status first, in one statement, so the slot is always released; then the email and the edit.
   let expired: BookingRow[] = [];
@@ -104,116 +133,32 @@ export async function runCron(env: Env): Promise<void> {
     await attempt(row, 'telegram edit', () => tg.editStatus(env, row, 'expired'));
   }
 
-  // (a2) DD-48: Reconcile upcoming confirmed bookings & active busy blocks against Google Calendar BEFORE
-  // Pre-call Brief (c) and Morning Agenda (c3). Events deleted directly on Google Calendar (404/410 or
-  // status='cancelled') transition D1 to cancelled/removed atomically (respecting live mutation locks),
-  // freeing daily_cap and suppressing ghost briefs/digests. Fails closed on any Google/network error.
-  let reconciledBookings = 0;
-  let reconciledBusy = 0;
-  if (googleReady) {
-    let remainingBudget = RECONCILE_CAP;
-    let consecutiveGoogleErrors = 0;
-    let aborted = false;
-
-    const probePresence = async (eventId: string, label: string): Promise<'active' | 'cancelled' | 'error'> => {
-      try {
-        const state = await checkEventPresence(env, eventId);
-        consecutiveGoogleErrors = 0;
-        return state;
-      } catch (error) {
-        console.error(`cron reconcile ${label}: presence check failed (${errorName(error)})`);
-        if (error instanceof GoogleAuthError) {
-          aborted = true;
-        } else if (error instanceof GoogleError) {
-          consecutiveGoogleErrors += 1;
-          if (consecutiveGoogleErrors >= RECONCILE_MAX_CONSECUTIVE_ERRORS) aborted = true;
-        }
-        return 'error';
-      }
-    };
-
-    let confirmedCandidates: BookingRow[] = [];
+  // (a2) DD-48 + DD-49: Reconcile upcoming confirmed bookings & active busy blocks against Google Calendar BEFORE
+  // Pre-call Brief (c) and Morning Agenda (c3). Alerts immediately on GoogleAuthError (expired/revoked refresh token)
+  // or after 2+ consecutive failing cron ticks for transient 5xx/429 outages (avoiding single-tick alert flapping),
+  // rate-limited by a 6h cooldown, with one recovery notice once Google responds cleanly again.
+  const rec = await reconcileGoogleCalendar(env, { dev, nowMs: now, tgReady, tg, logPrefix: 'cron reconcile' });
+  const reconciledBookings = rec.reconciledBookings;
+  const reconciledBusy = rec.reconciledBusy;
+  if (!dev && tgReady && rec.googleReady) {
     try {
-      confirmedCandidates = await upcomingConfirmedForReconcile(
-        env.DB,
-        Date.now(),
-        Math.min(BOOKING_RECONCILE_CAP, remainingBudget),
-      );
-    } catch (error) {
-      console.error(`cron reconcile: confirmed query failed (${errorName(error)})`);
-    }
-    for (const row of confirmedCandidates) {
-      if (aborted || remainingBudget <= 0) break;
-      const eventId = row.gcal_event_id;
-      if (!eventId) continue;
-      remainingBudget -= 1;
-      const state = await probePresence(eventId, row.public_id);
-      if (state !== 'cancelled') continue;
-      try {
-        const done = await cancelConfirmedFromCalendar(
-          env.DB,
-          row.id,
-          eventId,
-          row.reschedule_count,
-          Date.now(),
-        );
-        if (!done) continue;
-        reconciledBookings += 1;
-        if (tgReady && done.tg_message_id != null) {
-          await attempt(done, 'reconcile telegram edit', () =>
-            tg.editStatus(env, done, 'cancelled', undefined, 'calendar'),
-          );
-        }
-      } catch (error) {
-        console.error(`cron reconcile ${row.public_id}: cancel update failed (${errorName(error)})`);
-      }
-    }
-
-    if (!aborted && remainingBudget > 0) {
-      let activeBlocks: Awaited<ReturnType<typeof listAllActiveBusyBlocks>> = [];
-      try {
-        activeBlocks = await listAllActiveBusyBlocks(env.DB, Date.now());
-      } catch (error) {
-        console.error(`cron reconcile: busy query failed (${errorName(error)})`);
-      }
-      if (activeBlocks.length > 0) {
-        // Rotate start offset across 15-min ticks when more active busy blocks exist than remaining budget
-        // so every recurring block is checked periodically without exceeding subrequest limits.
-        const count = Math.min(activeBlocks.length, remainingBudget);
-        const startOffset =
-          activeBlocks.length > count ? Math.floor(now / RECONCILE_SLOT_MS) % activeBlocks.length : 0;
-        for (let i = 0; i < count; i++) {
-          if (aborted || remainingBudget <= 0) break;
-          const block = activeBlocks[(startOffset + i) % activeBlocks.length];
-          if (!block.gcal_event_id) continue;
-          remainingBudget -= 1;
-          const state = await probePresence(block.gcal_event_id, `busy:${block.public_id}`);
-          if (state !== 'cancelled') continue;
-          try {
-            const removed = await markActiveBusyBlockRemovedFromCalendar(
-              env.DB,
-              block.public_id,
-              block.gcal_event_id,
-              Date.now(),
-            );
-            if (!removed) continue;
-            reconciledBusy += 1;
-            if (tgReady && removed.tg_message_id != null) {
-              try {
-                await tg.editBusyClosed(
-                  env,
-                  removed.tg_message_id,
-                  `Removed on Google Calendar · ${formatBusySummaryLine(removed)}.`,
-                );
-              } catch (error) {
-                console.error(`cron reconcile busy:${removed.public_id}: telegram edit failed (${errorName(error)})`);
-              }
-            }
-          } catch (error) {
-            console.error(`cron reconcile busy:${block.public_id}: remove update failed (${errorName(error)})`);
+      if (rec.authError || rec.aborted) {
+        const streak = await bumpGcalConsecFails(env.DB, Date.now());
+        if (rec.authError || streak >= 2) {
+          if (await claimGcalAlertSend(env.DB, Date.now(), GCAL_ALERT_COOLDOWN_MS)) {
+            const msg = rec.authError
+              ? '⚠️ Google Calendar authentication failed during sync. Refresh GOOGLE_REFRESH_TOKEN (run npm run google:auth).'
+              : '⚠️ Google Calendar sync hit repeated errors across consecutive runs. Check /status → More → Health or calendar permissions.';
+            await tg.sendText(env, msg, undefined, { honorQuietHours: true });
           }
         }
+      } else if ((rec.checkedBookings > 0 || rec.checkedBusy > 0) && rec.googleErrors === 0) {
+        if (await clearGcalAlertIfActive(env.DB, Date.now())) {
+          await tg.sendText(env, '✅ Google Calendar sync recovered.', undefined, { honorQuietHours: true });
+        }
       }
+    } catch (error) {
+      console.error(`cron: gcal health alert failed (${errorName(error)})`);
     }
   }
 
@@ -350,6 +295,10 @@ export async function runCron(env: Env): Promise<void> {
               inWindow && (await claimMorningDigest(env.DB, hostToday, sendAt, digestSettings.digestHour));
             if (claimed) {
               try {
+                const [hostSettings, pauseUntilUtc] = await Promise.all([
+                  getHostSettings(env.DB, sendAt),
+                  getPauseUntilUtc(env.DB, sendAt),
+                ]);
                 await tg.sendMorningAgenda(
                   env,
                   {
@@ -358,6 +307,8 @@ export async function runCron(env: Env): Promise<void> {
                     pendingAll: upcomingPending.pending,
                     pendingTotal: upcomingPending.pendingTotal,
                     busyToday,
+                    paused: hostSettings.paused,
+                    pauseUntilUtc,
                   },
                   sendAt,
                 );
@@ -415,6 +366,16 @@ export async function runCron(env: Env): Promise<void> {
     await pruneOldBusyBlocks(env.DB, retentionCutoff, RUN_CAP, now);
   } catch (error) {
     console.error(`cron: retention busy_blocks failed (${errorName(error)})`);
+  }
+
+  // (e) DD-49: Record cron heartbeat & silently refresh Pinned Live Status Bar (no-op if not pinned).
+  try {
+    await recordCronSuccess(env.DB, Date.now());
+  } catch (error) {
+    console.error(`cron: heartbeat record failed (${errorName(error)})`);
+  }
+  if (tgReady) {
+    await refreshPinnedStatusBar(env, tg, Date.now());
   }
 
   if (reconciledBookings > 0 || reconciledBusy > 0) {

@@ -6,6 +6,9 @@ import {
   DAILY_CAP_CHOICES,
   DEFAULT_DIGEST_HOUR,
   DEFAULT_NOTICE_HOURS,
+  DEFAULT_QUIET_END_MIN,
+  DEFAULT_QUIET_START_MIN,
+  HOST_TIME_ZONE,
   isDailyCap,
   isNoticeHours,
   normalizeWindows,
@@ -17,19 +20,30 @@ import {
   type TimeWindow,
 } from '../../data/meet';
 import { clean, errorName } from './security';
-import { isRealDate } from './time';
+import { formatInZone, isRealDate } from './time';
 
 const NOTICE_KEY = 'notice_hours';
 const PAUSED_KEY = 'bookings_paused';
 const PAUSE_MESSAGE_KEY = 'pause_message';
+const PAUSE_UNTIL_KEY = 'pause_until_utc';
 const DAILY_CAP_KEY = 'daily_cap';
 const DIGEST_ENABLED_KEY = 'digest_enabled';
 const DIGEST_HOUR_KEY = 'digest_hour';
 const DIGEST_LAST_SENT_KEY = 'digest_last_sent_date';
+const QUIET_ENABLED_KEY = 'quiet_hours_enabled';
+const QUIET_START_KEY = 'quiet_start_min';
+const QUIET_END_KEY = 'quiet_end_min';
+const PINNED_STATUS_MSG_KEY = 'pinned_status_msg_id';
+const LAST_CRON_OK_KEY = 'last_cron_ok_at';
+const GCAL_ALERT_LAST_SENT_KEY = 'gcal_alert_last_sent_at';
+const GCAL_ALERT_ACTIVE_KEY = 'gcal_alert_active';
+const GCAL_CONSEC_FAILS_KEY = 'gcal_consec_fails';
 
 const STRICT_CAP_RE = /^[1-6]$/;
 const STRICT_NOTICE_RE = /^\d+$/;
 const STRICT_HOUR_RE = /^(?:[0-9]|1[0-9]|2[0-3])$/;
+const STRICT_POS_INT_RE = /^[1-9]\d*$/;
+const STRICT_MIN_OF_DAY_RE = /^\d{1,4}$/;
 
 const UPSERT_SETTING_SQL = `INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`;
@@ -72,14 +86,15 @@ export async function setNoticeHours(db: D1Database, hours: number, nowMs: numbe
 }
 
 /**
- * Reads all host settings in one SELECT (`notice_hours`, `bookings_paused`, `pause_message`, `daily_cap`).
+ * Reads all host settings in one SELECT (`notice_hours`, `bookings_paused`, `pause_message`, `daily_cap`,
+ * `pause_until_utc`). Expired timed pauses automatically resolve to `paused = false` even between cron ticks.
  * Invalid or missing values and any D1 error fall back to DEFAULT_HOST_SETTINGS. Never throws.
  */
-export async function getHostSettings(db: D1Database): Promise<HostSettings> {
+export async function getHostSettings(db: D1Database, nowMs: number = Date.now()): Promise<HostSettings> {
   try {
     const { results } = await db
-      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4)')
-      .bind(NOTICE_KEY, PAUSED_KEY, PAUSE_MESSAGE_KEY, DAILY_CAP_KEY)
+      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)')
+      .bind(NOTICE_KEY, PAUSED_KEY, PAUSE_MESSAGE_KEY, DAILY_CAP_KEY, PAUSE_UNTIL_KEY)
       .all<{ key: string; value: string }>();
     const map = new Map(results.map((r) => [r.key, r.value]));
 
@@ -87,7 +102,10 @@ export async function getHostSettings(db: D1Database): Promise<HostSettings> {
     const parsedNotice = STRICT_NOTICE_RE.test(rawNotice) ? Number(rawNotice) : NaN;
     const noticeHours: NoticeHours = isNoticeHours(parsedNotice) ? parsedNotice : DEFAULT_NOTICE_HOURS;
 
-    const paused = map.get(PAUSED_KEY) === '1';
+    const rawUntil = map.get(PAUSE_UNTIL_KEY) ?? '';
+    const pauseUntil = STRICT_POS_INT_RE.test(rawUntil) ? Number(rawUntil) : null;
+    const rawPaused = map.get(PAUSED_KEY) === '1';
+    const paused = rawPaused && (pauseUntil === null || pauseUntil > nowMs);
     const rawMsg = map.get(PAUSE_MESSAGE_KEY) ?? '';
     const pauseMessage = paused ? cleanPauseMessage(rawMsg).slice(0, PAUSE_MESSAGE_MAX) : '';
 
@@ -102,16 +120,138 @@ export async function getHostSettings(db: D1Database): Promise<HostSettings> {
   }
 }
 
-/** Atomically updates `bookings_paused` and `pause_message`. Rejects pause messages over PAUSE_MESSAGE_MAX chars. */
-export async function setBookingsPaused(db: D1Database, paused: boolean, message: string, nowMs: number): Promise<void> {
+export interface BookingFlowSettings {
+  host: HostSettings;
+  quiet: QuietHoursSettings;
+  pinnedMsgId: number | null;
+}
+
+/**
+ * Single-SELECT snapshot of host settings, quiet hours, and pinned status bar ID for `POST /api/bookings` (DD-31 + DD-49),
+ * preserving the invariant of one `settings` read per booking request while avoiding follow-up queries in `waitUntil`.
+ */
+export async function getBookingFlowSettings(db: D1Database, nowMs: number = Date.now()): Promise<BookingFlowSettings> {
+  try {
+    const { results } = await db
+      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)')
+      .bind(
+        NOTICE_KEY,
+        PAUSED_KEY,
+        PAUSE_MESSAGE_KEY,
+        DAILY_CAP_KEY,
+        PAUSE_UNTIL_KEY,
+        QUIET_ENABLED_KEY,
+        QUIET_START_KEY,
+        QUIET_END_KEY,
+        PINNED_STATUS_MSG_KEY,
+      )
+      .all<{ key: string; value: string }>();
+    const map = new Map(results.map((r) => [r.key, r.value]));
+
+    const rawNotice = map.get(NOTICE_KEY) ?? '';
+    const parsedNotice = STRICT_NOTICE_RE.test(rawNotice) ? Number(rawNotice) : NaN;
+    const noticeHours: NoticeHours = isNoticeHours(parsedNotice) ? parsedNotice : DEFAULT_NOTICE_HOURS;
+
+    const rawUntil = map.get(PAUSE_UNTIL_KEY) ?? '';
+    const pauseUntil = STRICT_POS_INT_RE.test(rawUntil) ? Number(rawUntil) : null;
+    const rawPaused = map.get(PAUSED_KEY) === '1';
+    const paused = rawPaused && (pauseUntil === null || pauseUntil > nowMs);
+    const rawMsg = map.get(PAUSE_MESSAGE_KEY) ?? '';
+    const pauseMessage = paused ? cleanPauseMessage(rawMsg).slice(0, PAUSE_MESSAGE_MAX) : '';
+
+    const rawCap = map.get(DAILY_CAP_KEY) ?? '';
+    const parsedCap = STRICT_CAP_RE.test(rawCap) ? Number(rawCap) : NaN;
+    const dailyCap: DailyCap = isDailyCap(parsedCap) ? parsedCap : DAILY_CAP_CALLS;
+
+    const quietEnabled = map.get(QUIET_ENABLED_KEY) === '1';
+    const startMin = parseMinOfDay(map.get(QUIET_START_KEY), DEFAULT_QUIET_START_MIN);
+    const endMin = parseMinOfDay(map.get(QUIET_END_KEY), DEFAULT_QUIET_END_MIN);
+    const quiet: QuietHoursSettings =
+      startMin === endMin
+        ? { enabled: quietEnabled, startMin: DEFAULT_QUIET_START_MIN, endMin: DEFAULT_QUIET_END_MIN }
+        : { enabled: quietEnabled, startMin, endMin };
+
+    const rawPinned = map.get(PINNED_STATUS_MSG_KEY) ?? '';
+    const parsedPinned = STRICT_POS_INT_RE.test(rawPinned) ? Number(rawPinned) : null;
+    const pinnedMsgId = parsedPinned !== null && Number.isSafeInteger(parsedPinned) && parsedPinned > 0 ? parsedPinned : null;
+
+    return { host: { noticeHours, paused, pauseMessage, dailyCap }, quiet, pinnedMsgId };
+  } catch (error) {
+    console.error(`settings: read failed (${errorName(error)})`);
+    return { host: { ...DEFAULT_HOST_SETTINGS }, quiet: { ...DEFAULT_QUIET_HOURS }, pinnedMsgId: null };
+  }
+}
+
+/** Atomically updates `bookings_paused`, `pause_message`, and optional `pause_until_utc`. Rejects messages over PAUSE_MESSAGE_MAX chars. */
+export async function setBookingsPaused(
+  db: D1Database,
+  paused: boolean,
+  message: string,
+  nowMs: number,
+  pauseUntilUtc: number | null = null,
+): Promise<void> {
   const cleaned = paused ? cleanPauseMessage(message) : '';
   if (cleaned.length > PAUSE_MESSAGE_MAX) {
     throw new RangeError(`pause message must be at most ${PAUSE_MESSAGE_MAX} characters`);
   }
+  const untilStr =
+    paused && pauseUntilUtc !== null && Number.isSafeInteger(pauseUntilUtc) && pauseUntilUtc > nowMs
+      ? String(pauseUntilUtc)
+      : '';
   await db.batch([
     db.prepare(UPSERT_SETTING_SQL).bind(PAUSED_KEY, paused ? '1' : '0', nowMs),
     db.prepare(UPSERT_SETTING_SQL).bind(PAUSE_MESSAGE_KEY, cleaned, nowMs),
+    db.prepare(UPSERT_SETTING_SQL).bind(PAUSE_UNTIL_KEY, untilStr, nowMs),
   ]);
+}
+
+/** Returns the active timed-pause end timestamp (unix ms) if currently paused with a future deadline, else null. Never throws. */
+export async function getPauseUntilUtc(db: D1Database, nowMs: number = Date.now()): Promise<number | null> {
+  try {
+    const { results } = await db
+      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2)')
+      .bind(PAUSED_KEY, PAUSE_UNTIL_KEY)
+      .all<{ key: string; value: string }>();
+    const map = new Map(results.map((r) => [r.key, r.value]));
+    if (map.get(PAUSED_KEY) !== '1') return null;
+    const raw = map.get(PAUSE_UNTIL_KEY) ?? '';
+    if (!STRICT_POS_INT_RE.test(raw)) return null;
+    const until = Number(raw);
+    return Number.isSafeInteger(until) && until > nowMs ? until : null;
+  } catch (error) {
+    console.error(`settings: pause_until read failed (${errorName(error)})`);
+    return null;
+  }
+}
+
+/**
+ * Atomically auto-resumes an expired timed pause (cron step a0, DD-49). Returns true only on the single run that
+ * transitions `bookings_paused` from `'1'` to `'0'` when `pause_until_utc <= nowMs`.
+ */
+export async function autoResumeExpiredPause(db: D1Database, nowMs: number): Promise<boolean> {
+  const resumed = await db
+    .prepare(
+      `UPDATE settings
+          SET value = '0', updated_at = ?1
+        WHERE key = ?2
+          AND value = '1'
+          AND EXISTS (
+            SELECT 1 FROM settings
+             WHERE key = ?3
+               AND value GLOB '[0-9]*'
+               AND CAST(value AS INTEGER) > 0
+               AND CAST(value AS INTEGER) <= ?1
+          )
+       RETURNING value`,
+    )
+    .bind(nowMs, PAUSED_KEY, PAUSE_UNTIL_KEY)
+    .first<{ value: string }>();
+  if (!resumed) return false;
+  await db.batch([
+    db.prepare(UPSERT_SETTING_SQL).bind(PAUSE_MESSAGE_KEY, '', nowMs),
+    db.prepare(UPSERT_SETTING_SQL).bind(PAUSE_UNTIL_KEY, '', nowMs),
+  ]);
+  return true;
 }
 
 /** Stores `daily_cap` (1..6). Anything outside DAILY_CAP_CHOICES throws RangeError, unwritten. */
@@ -317,4 +457,192 @@ export async function claimMorningDigest(
     )
     .first<{ value: string }>();
   return row !== null;
+}
+
+// ---- Quiet Hours, Pinned Live Status Bar & Proactive Health Telemetry (DD-49) ----
+
+export interface QuietHoursSettings {
+  enabled: boolean;
+  startMin: number;
+  endMin: number;
+}
+
+export const DEFAULT_QUIET_HOURS: Readonly<QuietHoursSettings> = {
+  enabled: false,
+  startMin: DEFAULT_QUIET_START_MIN,
+  endMin: DEFAULT_QUIET_END_MIN,
+};
+
+const parseMinOfDay = (raw: string | undefined, fallback: number): number => {
+  if (!raw || !STRICT_MIN_OF_DAY_RE.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n < 24 * 60 ? n : fallback;
+};
+
+/** Reads Quiet Hours preferences from `settings`. Fails closed to DEFAULT_QUIET_HOURS (disabled, 23:00–07:30). Never throws. */
+export async function getQuietHoursSettings(db: D1Database): Promise<QuietHoursSettings> {
+  try {
+    const { results } = await db
+      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3)')
+      .bind(QUIET_ENABLED_KEY, QUIET_START_KEY, QUIET_END_KEY)
+      .all<{ key: string; value: string }>();
+    const map = new Map(results.map((r) => [r.key, r.value]));
+    const enabled = map.get(QUIET_ENABLED_KEY) === '1';
+    const startMin = parseMinOfDay(map.get(QUIET_START_KEY), DEFAULT_QUIET_START_MIN);
+    const endMin = parseMinOfDay(map.get(QUIET_END_KEY), DEFAULT_QUIET_END_MIN);
+    if (startMin === endMin) return { enabled, startMin: DEFAULT_QUIET_START_MIN, endMin: DEFAULT_QUIET_END_MIN };
+    return { enabled, startMin, endMin };
+  } catch (error) {
+    console.error(`settings: quiet hours read failed (${errorName(error)})`);
+    return { ...DEFAULT_QUIET_HOURS };
+  }
+}
+
+/** Enables or disables Quiet Hours in `settings`. */
+export async function setQuietHoursEnabled(db: D1Database, enabled: boolean, nowMs: number): Promise<void> {
+  await db.prepare(UPSERT_SETTING_SQL).bind(QUIET_ENABLED_KEY, enabled ? '1' : '0', nowMs).run();
+}
+
+/** Stores custom Quiet Hours start/end minutes (0..1439, startMin !== endMin) and enables Quiet Hours. */
+export async function setQuietHoursWindow(db: D1Database, startMin: number, endMin: number, nowMs: number): Promise<void> {
+  if (
+    !Number.isInteger(startMin) ||
+    !Number.isInteger(endMin) ||
+    startMin < 0 ||
+    startMin >= 24 * 60 ||
+    endMin < 0 ||
+    endMin >= 24 * 60 ||
+    startMin === endMin
+  ) {
+    throw new RangeError('quiet hours startMin and endMin must be distinct integers in 0..1439');
+  }
+  await db.batch([
+    db.prepare(UPSERT_SETTING_SQL).bind(QUIET_START_KEY, String(startMin), nowMs),
+    db.prepare(UPSERT_SETTING_SQL).bind(QUIET_END_KEY, String(endMin), nowMs),
+    db.prepare(UPSERT_SETTING_SQL).bind(QUIET_ENABLED_KEY, '1', nowMs),
+  ]);
+}
+
+/** True when Quiet Hours is enabled and `nowMs` (in `HOST_TIME_ZONE`) falls inside `[startMin, endMin)` (handles overnight wrap). */
+export function isInQuietHours(settings: QuietHoursSettings, nowMs: number): boolean {
+  if (!settings.enabled || settings.startMin === settings.endMin) return false;
+  const local = formatInZone(nowMs, HOST_TIME_ZONE);
+  const mins = Number(local.slice(11, 13)) * 60 + Number(local.slice(14, 16));
+  if (settings.startMin > settings.endMin) {
+    return mins >= settings.startMin || mins < settings.endMin;
+  }
+  return mins >= settings.startMin && mins < settings.endMin;
+}
+
+/** Reads the pinned live status message ID stored in `settings`, or null if none. Never throws. */
+export async function getPinnedStatusMessageId(db: D1Database): Promise<number | null> {
+  try {
+    const row = await db
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(PINNED_STATUS_MSG_KEY)
+      .first<{ value: string }>();
+    if (!row?.value || !STRICT_POS_INT_RE.test(row.value)) return null;
+    const id = Number(row.value);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  } catch (error) {
+    console.error(`settings: pinned status read failed (${errorName(error)})`);
+    return null;
+  }
+}
+
+/** Stores or clears the pinned live status message ID in `settings`. */
+export async function setPinnedStatusMessageId(db: D1Database, messageId: number | null, nowMs: number): Promise<void> {
+  const val = messageId !== null && Number.isSafeInteger(messageId) && messageId > 0 ? String(messageId) : '';
+  await db.prepare(UPSERT_SETTING_SQL).bind(PINNED_STATUS_MSG_KEY, val, nowMs).run();
+}
+
+export interface HealthTelemetry {
+  lastCronOkAt: number | null;
+  gcalAlertActive: boolean;
+  gcalAlertLastSentAt: number | null;
+}
+
+/** Records the latest successful cron heartbeat timestamp in `settings`. Best effort. */
+export async function recordCronSuccess(db: D1Database, nowMs: number): Promise<void> {
+  await db.prepare(UPSERT_SETTING_SQL).bind(LAST_CRON_OK_KEY, String(nowMs), nowMs).run();
+}
+
+/** Reads cron & Google Calendar alert telemetry from `settings`. Never throws. */
+export async function getHealthTelemetry(db: D1Database): Promise<HealthTelemetry> {
+  try {
+    const { results } = await db
+      .prepare('SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3)')
+      .bind(LAST_CRON_OK_KEY, GCAL_ALERT_ACTIVE_KEY, GCAL_ALERT_LAST_SENT_KEY)
+      .all<{ key: string; value: string }>();
+    const map = new Map(results.map((r) => [r.key, r.value]));
+    const parseTs = (k: string) => {
+      const raw = map.get(k) ?? '';
+      if (!STRICT_POS_INT_RE.test(raw)) return null;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) ? n : null;
+    };
+    return {
+      lastCronOkAt: parseTs(LAST_CRON_OK_KEY),
+      gcalAlertActive: map.get(GCAL_ALERT_ACTIVE_KEY) === '1',
+      gcalAlertLastSentAt: parseTs(GCAL_ALERT_LAST_SENT_KEY),
+    };
+  } catch (error) {
+    console.error(`settings: health telemetry read failed (${errorName(error)})`);
+    return { lastCronOkAt: null, gcalAlertActive: false, gcalAlertLastSentAt: null };
+  }
+}
+
+/** Atomically claims a rate-limited Google Calendar outage alert send (cooldown deduplication, DD-49). */
+export async function claimGcalAlertSend(db: D1Database, nowMs: number, cooldownMs: number): Promise<boolean> {
+  const cutoff = Math.max(0, nowMs - cooldownMs);
+  const row = await db
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(key) DO UPDATE
+          SET value = excluded.value, updated_at = excluded.updated_at
+        WHERE NOT (settings.value GLOB '[0-9]*' AND CAST(settings.value AS INTEGER) > ?4)
+       RETURNING value`,
+    )
+    .bind(GCAL_ALERT_LAST_SENT_KEY, String(nowMs), nowMs, cutoff)
+    .first<{ value: string }>();
+  if (!row) return false;
+  await db.prepare(UPSERT_SETTING_SQL).bind(GCAL_ALERT_ACTIVE_KEY, '1', nowMs).run();
+  return true;
+}
+
+/** Increments the consecutive Google Calendar cron failure counter and returns the new streak count. */
+export async function bumpGcalConsecFails(db: D1Database, nowMs: number): Promise<number> {
+  const row = await db
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?1, '1', ?2)
+       ON CONFLICT(key) DO UPDATE
+          SET value = CAST(
+                CASE WHEN settings.value GLOB '[0-9]*' THEN CAST(settings.value AS INTEGER) + 1 ELSE 1 END
+                AS TEXT
+              ),
+              updated_at = excluded.updated_at
+       RETURNING value`,
+    )
+    .bind(GCAL_CONSEC_FAILS_KEY, nowMs)
+    .first<{ value: string }>();
+  const n = Number(row?.value ?? '1');
+  return Number.isInteger(n) && n > 0 ? n : 1;
+}
+
+/** Atomically clears any non-zero failure streak and an active Google Calendar alert flag on recovery; returns true only once when recovering from an alerted outage. */
+export async function clearGcalAlertIfActive(db: D1Database, nowMs: number): Promise<boolean> {
+  const [, alertRes] = await db.batch([
+    db
+      .prepare(`UPDATE settings SET value = '0', updated_at = ?1 WHERE key = ?2 AND value <> '0'`)
+      .bind(nowMs, GCAL_CONSEC_FAILS_KEY),
+    db
+      .prepare(
+        `UPDATE settings
+            SET value = '0', updated_at = ?1
+          WHERE key = ?2 AND value = '1'
+         RETURNING value`,
+      )
+      .bind(nowMs, GCAL_ALERT_ACTIVE_KEY),
+  ]);
+  return (alertRes?.results?.length ?? 0) > 0;
 }

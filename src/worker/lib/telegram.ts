@@ -25,9 +25,24 @@ import {
   formatBusySummaryLine,
   isoWeekdayOf,
 } from './busy-rules';
-import { setTgMessageId, type BookingRow, type BusyBlockRow, type BusyDraftRow, type InviteLinkRow } from './db';
+import {
+  guestPastBookingSummary,
+  setTgMessageId,
+  type BookingRow,
+  type BookingStatsSummary,
+  type BusyBlockRow,
+  type BusyDraftRow,
+  type GuestHistorySummary,
+  type InviteLinkRow,
+} from './db';
 import { isDev, type Env } from './env';
 import { parseExtraGuests } from './google-event';
+import {
+  getQuietHoursSettings,
+  isInQuietHours,
+  type HealthTelemetry,
+  type QuietHoursSettings,
+} from './settings';
 import { devBotApi, recordOutbox } from './telegram.fake';
 import { formatInZone, hostTimeToMs, MINUTE_MS } from './time';
 
@@ -52,19 +67,53 @@ export interface UpcomingCallsData {
   confirmedStartIndex?: number;
 }
 
-/** Input payload for Morning Agenda Digest formatting (DD-47, Phase 8). */
+/** Input payload for Morning Agenda Digest formatting (DD-47, Phase 8, DD-49). */
 export interface MorningAgendaData {
   hostDate: string;
   confirmedToday: readonly BookingRow[];
   pendingAll: readonly BookingRow[];
   pendingTotal?: number;
   busyToday: ReadonlyArray<{ start: number; end: number; title: string; recurrenceLabel?: string | null }>;
+  paused?: boolean;
+  pauseUntilUtc?: number | null;
+}
+
+/** Input payload for the Pinned Live Status Bar (DD-49). */
+export interface PinnedStatusData {
+  paused: boolean;
+  pauseUntilUtc: number | null;
+  pendingCount: number;
+  confirmedTodayCount: number;
+  nextToday?: Pick<BookingRow, 'start_utc' | 'guest_name'> | null;
+  noticeHours: NoticeHours;
+  dailyCap: DailyCap;
+  digestEnabled: boolean;
+  digestHour: number;
+  nowMs: number;
+}
+
+/** Input payload for the System Health & Diagnostics screen (DD-49). */
+export interface HealthViewData {
+  googleReady: boolean;
+  googleOk: boolean | null;
+  googleError?: string;
+  calendarIds: readonly string[];
+  resendReady: boolean;
+  telegramReady: boolean;
+  manageSecretReady: boolean;
+  telemetry: HealthTelemetry;
+  unresolvedBusyCount: number;
+  upcomingCounts: { pending: number; confirmed: number };
+  activeLinks: number;
+  quiet: QuietHoursSettings;
+  pinnedActive: boolean;
+  nowMs: number;
 }
 
 export interface Telegram {
   /** Sends the request message with Approve / Decline and stores its id; rejects with a plain Error (no token in it)
    * when a configured send fails, leaving tg_message_id NULL for the cron's retry (P11). */
-  notifyNew(env: Env, booking: BookingRow): Promise<void>;
+  notifyNew(env: Env, booking: BookingRow, opts?: { silent?: boolean }): Promise<void>;
   /** Rewrites the request message `booking.tg_message_id` with the status line (and `extra` as one more line); keeps
    * Join Google Meet + Calendar buttons when `status === 'confirmed'`, else Calendar only (DD-46, DD-48). Best effort. */
   editStatus(env: Env, booking: BookingRow, status: ShownStatus, extra?: string, byHost?: boolean | 'calendar'): Promise<void>;
@@ -99,8 +148,25 @@ export interface Telegram {
   editClearMenu(env: Env, messageId: number, overrides: Record<string, DateOverride>): Promise<void>;
   /** Replaces a message with plain text and clears its inline keyboard (DD-46). Best effort. */
   editPlainClosed(env: Env, messageId: number, text: string): Promise<void>;
-  /** One plain message to the owner, optionally as a reply. Best effort. */
-  sendText(env: Env, text: string, replyTo?: number): Promise<void>;
+  /** One plain message to the owner, optionally as a reply and/or honoring Quiet Hours (DD-49). Best effort. */
+  sendText(env: Env, text: string, replyTo?: number, opts?: { honorQuietHours?: boolean }): Promise<void>;
+  /** Sends a plain message with an arbitrary inline keyboard; returns Telegram `message_id` or null (DD-49). */
+  sendMarkup(
+    env: Env,
+    text: string,
+    replyMarkup: { inline_keyboard: unknown[][] },
+    replyTo?: number,
+    opts?: { honorQuietHours?: boolean; disableNotification?: boolean },
+  ): Promise<number | null>;
+  /** Edits a message in place with plain text and inline keyboard; returns true when Telegram confirms (DD-49). */
+  editMarkup(
+    env: Env,
+    messageId: number,
+    text: string,
+    replyMarkup: { inline_keyboard: unknown[][] },
+  ): Promise<boolean>;
+  /** Pins a message silently in the owner's chat (`pinChatMessage`); returns true on success (DD-49). */
+  pinMessage(env: Env, messageId: number): Promise<boolean>;
   /** Answers a button press, with a toast text or without. Best effort. */
   answerCallback(env: Env, callbackQueryId: string, text?: string): Promise<void>;
   /** Sends the /notice menu with the check mark on `current`, optionally as a reply (DD-31). Best effort. */
@@ -127,7 +193,7 @@ export interface Telegram {
   /** Redraws the `/digest` interactive configuration menu in place (DD-47, Phase 8). Best effort. */
   editDigestMenu(env: Env, messageId: number, enabled: boolean, hour: number): Promise<void>;
   /** Sends the immediate VIP auto-confirmed notice (DD-38, Phase 5) and stores its message_id for later replies/edits. */
-  notifyVipConfirmed(env: Env, booking: BookingRow, label?: string): Promise<void>;
+  notifyVipConfirmed(env: Env, booking: BookingRow, label?: string, opts?: { silent?: boolean }): Promise<void>;
   /** Sends the active invite links list with per-link inline Revoke buttons (Phase 5). Best effort. */
   sendActiveLinks(env: Env, links: readonly InviteLinkRow[], siteUrl: string, replyTo?: number): Promise<void>;
   /** Redraws the `/links` message after a Revoke button press (Phase 5). Best effort. */
@@ -251,18 +317,31 @@ export function formatHostDayLabel(date: string): string {
 /** Daily cap in words: '1 call/day', '3 calls/day'. */
 export const capText = (cap: number) => (cap === 1 ? '1 call/day' : `${cap} calls/day`);
 
+/** Formats returning-guest context when the guest has prior confirmed calls in D1 (DD-49). */
+export function formatGuestHistoryLine(history: GuestHistorySummary | null | undefined): string | null {
+  if (!history || history.pastConfirmedCount <= 0) return null;
+  const countTxt = history.pastConfirmedCount === 1 ? '1 past call' : `${history.pastConfirmedCount} past calls`;
+  if (history.lastConfirmedStartUtc) {
+    const lastDay = formatHostDayLabel(formatInZone(history.lastConfirmedStartUtc, HOST_TIME_ZONE).slice(0, 10));
+    return `Returning guest · ${countTxt} (last: ${lastDay})`;
+  }
+  return `Returning guest · ${countTxt}`;
+}
+
 // Design 08 blocks above the last one: type, slot (host and guest time), guest, topic. Values verbatim (P10).
-function requestBlocks(b: BookingRow, heading?: string): string[] {
+function requestBlocks(b: BookingRow, heading?: string, history?: GuestHistorySummary | null): string[] {
   const call = findCallType(b.type);
   if (!call) throw new Error(`unknown call type ${b.type}`);
   const slot = hostSlot(b);
   const g = partsIn(b.start_utc, b.guest_tz, { hour: 'numeric', minute: '2-digit', hour12: true });
   const city = b.guest_tz.slice(b.guest_tz.lastIndexOf('/') + 1).replace(/_/g, ' ');
   const extraGuests = parseExtraGuests(b.extra_guests_json, b.guest_email);
+  const historyLine = formatGuestHistoryLine(history);
   const guest = [
     `${b.guest_name} · ${b.guest_email}`,
     ...(extraGuests.length ? [`Guests: ${extraGuests.join(', ')}`] : []),
     ...(b.link ? [b.link] : []),
+    ...(historyLine ? [historyLine] : []),
   ];
   return [
     heading ?? `New call request · ${call.name}, ${call.minutes} min`,
@@ -319,13 +398,14 @@ function declineConfirmKeyboard(b: BookingRow) {
   };
 }
 
-/** Inline Control Hub keyboard attached to `/status` and `/start` (DD-46). */
+/** Inline Control Hub 3x3 keyboard attached to `/status` and `/start` (DD-46, DD-49). */
 export function statusHubKeyboard(paused: boolean) {
   return {
     inline_keyboard: [
       [
         { text: 'Upcoming calls', callback_data: 'hub:up' },
         { text: '+ Block busy', callback_data: 'b:d:0' },
+        { text: 'Sync', callback_data: 'hub:sync' },
       ],
       [
         { text: 'Notice', callback_data: 'hub:notice' },
@@ -335,8 +415,68 @@ export function statusHubKeyboard(paused: boolean) {
       [
         { text: 'New link', callback_data: 'hub:link' },
         { text: 'Open slots', callback_data: 'hub:slots' },
+        { text: 'More ▾', callback_data: 'hub:more' },
       ],
     ],
+  };
+}
+
+/** Secondary Ops & Settings Control Hub screen edited in place from `More ▾` (DD-49). */
+export function hubMoreMenuMessage(opts: {
+  paused: boolean;
+  pauseUntilUtc: number | null;
+  digestEnabled: boolean;
+  digestHour: number;
+  quiet: QuietHoursSettings;
+  pinnedActive: boolean;
+}) {
+  const quietLabel = opts.quiet.enabled
+    ? `On (${formatBusyMinutes(opts.quiet.startMin)}–${formatBusyMinutes(opts.quiet.endMin)})`
+    : `Off (${formatBusyMinutes(opts.quiet.startMin)}–${formatBusyMinutes(opts.quiet.endMin)})`;
+  const digestLabel = opts.digestEnabled ? `On (${formatDigestHour(opts.digestHour)})` : 'Off';
+  const pauseLabel = opts.paused
+    ? opts.pauseUntilUtc
+      ? `Paused until ${formatHostDayLabel(formatInZone(opts.pauseUntilUtc, HOST_TIME_ZONE).slice(0, 10))} ${formatInZone(opts.pauseUntilUtc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL}`
+      : 'Paused (manual)'
+    : 'Open';
+  const text = [
+    'More controls & settings',
+    '',
+    `Status: ${pauseLabel}`,
+    `Morning digest: ${digestLabel}`,
+    `Quiet hours: ${quietLabel}`,
+    `Pinned live bar: ${opts.pinnedActive ? 'Active' : 'Not pinned'}`,
+  ].join('\n');
+  return {
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: 'Busy list', callback_data: 'hub:busylist' },
+          { text: 'Active links', callback_data: 'hub:links' },
+          { text: 'Stats', callback_data: 'hub:stats:30' },
+        ],
+        [
+          { text: 'Day off', callback_data: 'hub:off' },
+          { text: 'Custom hours', callback_data: 'hub:hours' },
+          { text: 'Clear overrides', callback_data: 'hub:clear' },
+        ],
+        [
+          { text: 'Digest', callback_data: 'hub:digest' },
+          { text: 'Quiet hours', callback_data: 'hub:quiet' },
+          { text: 'Timed pause', callback_data: 'hub:pausemenu' },
+        ],
+        [
+          { text: 'Troubleshoot', callback_data: 'hub:ts' },
+          { text: 'Health', callback_data: 'hub:health' },
+          { text: opts.pinnedActive ? 'Refresh pin' : 'Pin status bar', callback_data: 'hub:pin' },
+        ],
+        [
+          { text: '← Hub', callback_data: 'hub:home' },
+          { text: 'Refresh', callback_data: 'hub:more' },
+        ],
+      ],
+    },
   };
 }
 
@@ -361,8 +501,8 @@ export function linkMenuMessage() {
   };
 }
 
-/** 7-day 1-tap `/off` picker menu (`today..today+6`; DD-46 O5). */
-export function offPickerMessage(today: string) {
+/** 7-day 1-tap `/off` picker menu (`today..today+6`; DD-46 O5, DD-49). */
+export function offPickerMessage(today: string, withHubBack = false) {
   const buttons: Array<{ text: string; callback_data: string }> = [];
   for (let i = 0; i < 7; i++) {
     const date = addCalendarDays(today, i);
@@ -372,6 +512,7 @@ export function offPickerMessage(today: string) {
   }
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
   return {
     text: 'Pick a day to mark off (existing bookings are unchanged):',
     reply_markup: { inline_keyboard: rows },
@@ -381,13 +522,17 @@ export function offPickerMessage(today: string) {
 const MAX_CLEAR_TEXT = 3900;
 const MAX_CLEAR_BUTTONS = 15;
 
-/** Interactive `/clear` list of upcoming date overrides with 1-tap Clear buttons (DD-46 O5). */
-export function clearOverridesMessage(overrides: Record<string, DateOverride>) {
+/** Interactive `/clear` list of upcoming date overrides with 1-tap Clear buttons (DD-46 O5, DD-49). */
+export function clearOverridesMessage(overrides: Record<string, DateOverride>, withHubBack = false) {
   const entries = Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b));
   if (entries.length === 0) {
     return {
       text: 'No date overrides in the next 30 days.',
-      reply_markup: { inline_keyboard: [] as Array<Array<{ text: string; callback_data: string }>> },
+      reply_markup: {
+        inline_keyboard: withHubBack
+          ? [[{ text: '← Hub', callback_data: 'hub:home' }]]
+          : ([] as Array<Array<{ text: string; callback_data: string }>>),
+      },
     };
   }
   const lines: string[] = ['Date overrides (next 30 days):'];
@@ -411,6 +556,7 @@ export function clearOverridesMessage(overrides: Record<string, DateOverride>) {
   if (shown < entries.length) lines.push(`… (${entries.length - shown} more)`);
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
   return {
     text: lines.join('\n'),
     reply_markup: { inline_keyboard: rows },
@@ -443,7 +589,15 @@ export function upcomingCallsMessage(data: UpcomingCallsData, nowMs: number) {
   if (data.pending.length === 0 && data.confirmed.length === 0) {
     return {
       text: 'No upcoming calls or waiting requests.',
-      reply_markup: { inline_keyboard: [[{ text: 'Refresh', callback_data: 'hub:up' }]] },
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: 'Refresh', callback_data: 'hub:up' },
+            { text: 'Sync', callback_data: 'hub:sync' },
+            { text: '← Hub', callback_data: 'hub:home' },
+          ],
+        ],
+      },
     };
   }
 
@@ -474,11 +628,14 @@ export function upcomingCallsMessage(data: UpcomingCallsData, nowMs: number) {
       shown += 1;
       const aCb = `a:${b.public_id}:r${b.reschedule_count}`;
       const dCb = `d:${b.public_id}:r${b.reschedule_count}`;
+      const vCb = `uv:${b.public_id}:${page}`;
       if (totalButtonsUsed < MAX_UPCOMING_BUTTON_ROWS && fitsCb(aCb) && fitsCb(dCb)) {
-        keyboardRows.push([
+        const row: Btn[] = [
           { text: `Approve #${num}`, callback_data: aCb },
           { text: `Decline #${num}`, callback_data: dCb },
-        ]);
+        ];
+        if (fitsCb(vCb)) row.push({ text: `Info #${num}`, callback_data: vCb });
+        keyboardRows.push(row);
         totalButtonsUsed += 1;
       }
     }
@@ -507,10 +664,12 @@ export function upcomingCallsMessage(data: UpcomingCallsData, nowMs: number) {
         len += line.length + 1;
         shown += 1;
         const hcCb = `hc:${b.public_id}:r${b.reschedule_count}`;
+        const vCb = `uv:${b.public_id}:${page}`;
         if (totalButtonsUsed < MAX_UPCOMING_BUTTON_ROWS && fitsCb(hcCb)) {
           const row: Btn[] = [];
           const meetUrl = safeHttpUrl(b.meet_url);
           if (meetUrl) row.push({ text: `Meet #${num}`, url: meetUrl });
+          if (fitsCb(vCb)) row.push({ text: `Info #${num}`, callback_data: vCb });
           row.push({ text: `Cancel #${num}`, callback_data: hcCb });
           keyboardRows.push(row);
           totalButtonsUsed += 1;
@@ -525,12 +684,67 @@ export function upcomingCallsMessage(data: UpcomingCallsData, nowMs: number) {
     }
   }
 
-  const navRow: Btn[] = [];
-  if (page > 0) navRow.push({ text: '← Prev', callback_data: `hub:up:${page - 1}` });
-  navRow.push({ text: 'Refresh', callback_data: totalPages > 1 ? `hub:up:${page}` : 'hub:up' });
-  if (page + 1 < totalPages) navRow.push({ text: 'Next →', callback_data: `hub:up:${page + 1}` });
-  keyboardRows.push(navRow);
+  if (totalPages > 1) {
+    const navRow: Btn[] = [];
+    if (page > 0) navRow.push({ text: '← Prev', callback_data: `hub:up:${page - 1}` });
+    navRow.push({ text: 'Refresh', callback_data: `hub:up:${page}` });
+    if (page + 1 < totalPages) navRow.push({ text: 'Next →', callback_data: `hub:up:${page + 1}` });
+    keyboardRows.push(navRow);
+    keyboardRows.push([
+      { text: 'Sync', callback_data: 'hub:sync' },
+      { text: '← Hub', callback_data: 'hub:home' },
+    ]);
+  } else {
+    keyboardRows.push([
+      { text: 'Refresh', callback_data: 'hub:up' },
+      { text: 'Sync', callback_data: 'hub:sync' },
+      { text: '← Hub', callback_data: 'hub:home' },
+    ]);
+  }
   return { text: lines.join('\n'), reply_markup: { inline_keyboard: keyboardRows } };
+}
+
+/** Full booking details screen opened in place from `/upcoming` `Info #N` (`uv:<pub>:<page>`; DD-49). */
+export function upcomingDetailMessage(
+  b: BookingRow,
+  page: number,
+  nowMs: number,
+  history?: GuestHistorySummary | null,
+) {
+  const call = findCallType(b.type);
+  const callLabel = call ? `${call.name}, ${call.minutes} min` : `${b.type} min`;
+  const heading =
+    b.status === 'pending'
+      ? `Waiting request · ${callLabel}`
+      : b.status === 'confirmed'
+        ? `Confirmed call · ${callLabel}`
+        : `Call (${b.status}) · ${callLabel}`;
+  const blocks = requestBlocks(b, heading, history);
+  if (b.status === 'pending') {
+    blocks.push(expiryHint(b, nowMs));
+  } else if (b.status === 'confirmed') {
+    blocks.push('Confirmed on Google Calendar.');
+  }
+  type Btn = { text: string; callback_data?: string; url?: string };
+  const rows: Btn[][] = [];
+  if (b.status === 'pending') {
+    rows.push([
+      { text: 'Approve', callback_data: `a:${b.public_id}:r${b.reschedule_count}` },
+      { text: 'Decline', callback_data: `d:${b.public_id}:r${b.reschedule_count}` },
+    ]);
+  } else if (b.status === 'confirmed') {
+    const meetUrl = safeHttpUrl(b.meet_url);
+    const actionRow: Btn[] = [];
+    if (meetUrl) actionRow.push({ text: 'Join Google Meet', url: meetUrl });
+    actionRow.push({ text: 'Cancel call', callback_data: `hc:${b.public_id}:r${b.reschedule_count}` });
+    rows.push(actionRow);
+  }
+  rows.push(calendarButton(b));
+  rows.push([
+    { text: '← Upcoming', callback_data: page > 0 ? `hub:up:${page}` : 'hub:up' },
+    { text: '← Hub', callback_data: 'hub:home' },
+  ]);
+  return { text: blocks.join('\n\n'), reply_markup: { inline_keyboard: rows } };
 }
 
 /** Confirmation prompt shown after tapping Cancel (`hc:`) on a confirmed call (DD-46). */
@@ -583,20 +797,22 @@ export function upcomingDeclineConfirmMessage(b: BookingRow) {
   };
 }
 
-/** Plain-text pre-call brief sent 15–35 min before a confirmed call (DD-37, Phase 4). */
-export function formatPreCallBrief(b: BookingRow, nowMs: number): string {
+/** Plain-text pre-call brief sent 15–35 min before a confirmed call (DD-37, Phase 4, DD-49). */
+export function formatPreCallBrief(b: BookingRow, nowMs: number, history?: GuestHistorySummary | null): string {
   const call = findCallType(b.type);
   if (!call) throw new Error(`unknown call type ${b.type}`);
   const slot = hostSlot(b);
   const mins = Math.max(1, Math.round((b.start_utc - nowMs) / MINUTE_MS));
   const langSuffix = CALL_LANGUAGES.length > 1 ? ` · Language: ${languageName(b.language)}` : '';
   const extraGuests = parseExtraGuests(b.extra_guests_json, b.guest_email);
+  const historyLine = formatGuestHistoryLine(history);
   const header = [
     `Upcoming call in ~${mins} min · ${call.name} (${call.minutes} min)`,
     `${slot.times} ${HOST_TIME_ZONE_LABEL}${langSuffix}`,
     `${b.guest_name} · ${b.guest_email}`,
     ...(extraGuests.length ? [`Guests: ${extraGuests.join(', ')}`] : []),
     ...(b.link ? [b.link] : []),
+    ...(historyLine ? [historyLine] : []),
   ].join('\n');
   return `${header}\n\n“${b.topic}”`;
 }
@@ -673,30 +889,306 @@ export function formatMorningAgenda(data: MorningAgendaData, nowMs: number): str
   appendSection(`Waiting for approval (${pendingTotal}):`, pendingLines, reserveAfterPending, pendingTotal);
   appendSection(`Busy blocks today (${busyLines.length}):`, busyLines, 0);
 
+  if (data.paused) {
+    const untilPart = data.pauseUntilUtc
+      ? ` until ${formatHostDayLabel(formatInZone(data.pauseUntilUtc, HOST_TIME_ZONE).slice(0, 10))} ${formatInZone(data.pauseUntilUtc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL}`
+      : '';
+    const note = `⏸ Bookings are currently paused${untilPart}.`;
+    if (len + note.length + 2 <= MAX_DIGEST_TEXT) {
+      lines.push('', note);
+    }
+  }
+
   const out = lines.join('\n');
   return out.length <= MAX_DIGEST_TEXT ? out : `${out.slice(0, MAX_DIGEST_TEXT - 1)}…`;
 }
 
-/** Inline menu for `/digest` (DD-47, Phase 8). */
-export function digestMenuMessage(enabled: boolean, hour: number) {
+/** Inline menu for `/digest` (DD-47, Phase 8, DD-49). */
+export function digestMenuMessage(enabled: boolean, hour: number, withHubBack = false) {
   const hourStr = formatDigestHour(hour);
   const text = enabled
     ? `Morning digest: On (${hourStr} ${HOST_TIME_ZONE_LABEL})`
     : `Morning digest: Off (${hourStr} ${HOST_TIME_ZONE_LABEL} when enabled)`;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: `${enabled ? '✓ ' : ''}On`, callback_data: 'dg:1' },
+      { text: `${!enabled ? '✓ ' : ''}Off`, callback_data: 'dg:0' },
+    ],
+    [
+      { text: `${hour === 7 ? '✓ ' : ''}07:00`, callback_data: 'dgh:7' },
+      { text: `${hour === 8 ? '✓ ' : ''}08:00`, callback_data: 'dgh:8' },
+      { text: `${hour === 9 ? '✓ ' : ''}09:00`, callback_data: 'dgh:9' },
+    ],
+    [{ text: 'Send preview', callback_data: 'dg:test' }],
+  ];
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
   return {
     text,
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+/** Compact 2-line Pinned Live Status Bar text & keyboard (DD-49). */
+export function formatPinnedStatusBar(data: PinnedStatusData): string {
+  const badge = data.paused
+    ? data.pauseUntilUtc
+      ? `⏸ Paused (until ${formatHostDayLabel(formatInZone(data.pauseUntilUtc, HOST_TIME_ZONE).slice(0, 10))})`
+      : '⏸ Paused'
+    : '🟢 Open';
+  const nextPart = data.nextToday
+    ? ` (next ${formatInZone(data.nextToday.start_utc, HOST_TIME_ZONE).slice(11)} ${data.nextToday.guest_name})`
+    : '';
+  const todayPart =
+    data.confirmedTodayCount === 1
+      ? `Today: 1 call${nextPart}`
+      : `Today: ${data.confirmedTodayCount} calls${nextPart}`;
+  const updated = formatInZone(data.nowMs, HOST_TIME_ZONE).slice(11);
+  const digestPart = data.digestEnabled ? `Digest ${formatDigestHour(data.digestHour)}` : 'Digest Off';
+  return [
+    `${badge} · ${data.pendingCount} pending · ${todayPart}`,
+    `Notice ${data.noticeHours}h · Cap ${data.dailyCap}/d · ${digestPart} · Updated ${updated} ${HOST_TIME_ZONE_LABEL}`,
+  ].join('\n');
+}
+
+export function pinnedStatusKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        { text: 'Open Hub', callback_data: 'hub:open' },
+        { text: 'Upcoming', callback_data: 'hub:up' },
+        { text: '+ Busy', callback_data: 'b:d:0' },
+        { text: 'Refresh', callback_data: 'hub:pinref' },
+      ],
+    ],
+  };
+}
+
+const QUIET_PRESETS: ReadonlyArray<{ label: string; startMin: number; endMin: number }> = [
+  { label: '22:00–07:00', startMin: 22 * 60, endMin: 7 * 60 },
+  { label: '23:00–07:30', startMin: 23 * 60, endMin: 7 * 60 + 30 },
+  { label: '23:30–08:00', startMin: 23 * 60 + 30, endMin: 8 * 60 },
+];
+
+/** Quiet Hours configuration menu (DD-49). */
+export function quietHoursMenuMessage(q: QuietHoursSettings, withHubBack = false) {
+  const win = `${formatBusyMinutes(q.startMin)}–${formatBusyMinutes(q.endMin)}`;
+  const text = [
+    q.enabled ? `Quiet hours: On (${win} ${HOST_TIME_ZONE_LABEL})` : `Quiet hours: Off (${win} ${HOST_TIME_ZONE_LABEL} when enabled)`,
+    'Non-urgent alerts (new requests, cancellations, expiry nudges) arrive silently during quiet hours. Pre-call briefs always notify.',
+    'Tip: /quiet 22:30-07:00 sets a custom window.',
+  ].join('\n');
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: `${q.enabled ? '✓ ' : ''}On`, callback_data: 'qh:1' },
+      { text: `${!q.enabled ? '✓ ' : ''}Off`, callback_data: 'qh:0' },
+    ],
+    QUIET_PRESETS.map((p) => ({
+      text: `${q.startMin === p.startMin && q.endMin === p.endMin ? '✓ ' : ''}${p.label}`,
+      callback_data: `qhw:${p.startMin}:${p.endMin}`,
+    })),
+  ];
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
+  return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+/** Timed auto-resume Pause menu (DD-49). */
+export function timedPauseMenuMessage(paused: boolean, pauseUntilUtc: number | null, pauseMessage: string, withHubBack = true) {
+  const statusLine = paused
+    ? pauseUntilUtc
+      ? `Currently paused until ${formatHostDayLabel(formatInZone(pauseUntilUtc, HOST_TIME_ZONE).slice(0, 10))} ${formatInZone(pauseUntilUtc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL}.`
+      : 'Currently paused (manual resume).'
+    : 'Bookings are currently open.';
+  const lines = ['Timed pause', '', statusLine];
+  if (paused && pauseMessage) lines.push(`Message: ${pauseMessage}`);
+  lines.push('', 'Pick how long to pause new bookings (auto-resumes automatically):');
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: 'Until tomorrow', callback_data: 'pt:1d' },
+      { text: '3 days', callback_data: 'pt:3d' },
+    ],
+    [
+      { text: '1 week', callback_data: 'pt:7d' },
+      { text: 'Until manual resume', callback_data: 'pt:0' },
+    ],
+  ];
+  if (paused) rows.push([{ text: 'Resume now', callback_data: 'p:0' }]);
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
+  return { text: lines.join('\n'), reply_markup: { inline_keyboard: rows } };
+}
+
+export const HOURS_PRESETS: ReadonlyArray<{
+  code: string;
+  label: string;
+  windows: ReadonlyArray<{ startMin: number; endMin: number }>;
+}> = [
+  { code: 'am', label: 'Morning (09:00–12:00)', windows: [{ startMin: 9 * 60, endMin: 12 * 60 }] },
+  { code: 'pm', label: 'Afternoon (13:30–17:00)', windows: [{ startMin: 13 * 60 + 30, endMin: 17 * 60 }] },
+  { code: 'half', label: 'Half day (09:00–13:00)', windows: [{ startMin: 9 * 60, endMin: 13 * 60 }] },
+  { code: 'late', label: 'Late (14:00–19:00)', windows: [{ startMin: 14 * 60, endMin: 19 * 60 }] },
+  {
+    code: 'split',
+    label: 'Split (09:00–12:00, 14:00–17:00)',
+    windows: [
+      { startMin: 9 * 60, endMin: 12 * 60 },
+      { startMin: 14 * 60, endMin: 17 * 60 },
+    ],
+  },
+];
+
+/** 7-day date picker for interactive `/hours` (DD-49). */
+export function hoursDatePickerMessage(today: string, withHubBack = false) {
+  const buttons: Array<{ text: string; callback_data: string }> = [];
+  for (let i = 0; i < 7; i++) {
+    const date = addCalendarDays(today, i);
+    const shortLabel = formatHostDayLabel(date);
+    const text = i === 0 ? `Today (${shortLabel})` : i === 1 ? `Tomorrow (${shortLabel})` : shortLabel;
+    buttons.push({ text, callback_data: `hr:d:${date}` });
+  }
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
+  return {
+    text: 'Pick custom hours · Step 1 of 2: Choose a date (or type /hours YYYY-MM-DD 10:00-12:00,14:00-16:00):',
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+/** Preset windows picker for interactive `/hours` Step 2 (DD-49). */
+export function hoursPresetPickerMessage(date: string) {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = HOURS_PRESETS.map((p) => [
+    { text: p.label, callback_data: `hr:p:${date}:${p.code}` },
+  ]);
+  rows.push([
+    { text: '← Dates', callback_data: 'hub:hours' },
+    { text: '← Hub', callback_data: 'hub:home' },
+  ]);
+  return {
+    text: `Pick custom hours · Step 2 of 2: ${formatHostDayLabel(date)} (${date}) ${HOST_TIME_ZONE_LABEL}\nOr type /hours ${date} HH:MM-HH:MM[,HH:MM-HH:MM]`,
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+/** Inline duration & horizon switcher keyboard for `/slots` (DD-49). */
+export function slotsKeyboard(type: 30 | 60, days: number, withHubBack = true) {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: `${type === 30 ? '✓ ' : ''}30m`, callback_data: `sl:30:${days}` },
+      { text: `${type === 60 ? '✓ ' : ''}60m`, callback_data: `sl:60:${days}` },
+    ],
+    [
+      { text: `${days === 3 ? '✓ ' : ''}3d`, callback_data: `sl:${type}:3` },
+      { text: `${days === 7 ? '✓ ' : ''}7d`, callback_data: `sl:${type}:7` },
+      { text: `${days === 14 ? '✓ ' : ''}14d`, callback_data: `sl:${type}:14` },
+    ],
+  ];
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
+  return { inline_keyboard: rows };
+}
+
+/** 7-day date picker for interactive `/troubleshoot` (DD-49). */
+export function troubleshootDatePickerMessage(today: string) {
+  const buttons: Array<{ text: string; callback_data: string }> = [];
+  for (let i = 0; i < 7; i++) {
+    const date = addCalendarDays(today, i);
+    const shortLabel = formatHostDayLabel(date);
+    const text = i === 0 ? `Today (${shortLabel})` : i === 1 ? `Tomorrow (${shortLabel})` : shortLabel;
+    buttons.push({ text, callback_data: `ts:${date}:30` });
+  }
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
+  return {
+    text: 'Troubleshoot slots · Pick a date to inspect why each slot is free or blocked:',
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+export function troubleshootResultKeyboard(date: string, type: 30 | 60) {
+  return {
+    inline_keyboard: [
+      [
+        { text: `${type === 30 ? '✓ ' : ''}30m`, callback_data: `ts:${date}:30` },
+        { text: `${type === 60 ? '✓ ' : ''}60m`, callback_data: `ts:${date}:60` },
+      ],
+      [
+        { text: '← Dates', callback_data: 'hub:ts' },
+        { text: '← Hub', callback_data: 'hub:home' },
+      ],
+    ],
+  };
+}
+
+/** Booking volume & outcome stats message for `/stats` (DD-49). */
+export function statsMessage(stats: BookingStatsSummary) {
+  const decided = stats.confirmed + stats.declined + stats.expired;
+  const approvalPct = decided > 0 ? Math.round((stats.confirmed / decided) * 100) : null;
+  const typeSummary = Object.entries(stats.byType)
+    .map(([mins, count]) => `${mins}m: ${count}`)
+    .join(' · ');
+  const lines = [
+    `Booking stats (last ${stats.days} days)`,
+    '',
+    `Total requests: ${stats.total}`,
+    `✅ Confirmed: ${stats.confirmed}${approvalPct !== null ? ` (${approvalPct}% of decided)` : ''}`,
+    `⏳ Pending: ${stats.pending}`,
+    `✖ Declined: ${stats.declined} · Expired: ${stats.expired} · Cancelled: ${stats.cancelled}`,
+    `Rescheduled: ${stats.rescheduled} · Via invite link: ${stats.viaInvite}`,
+    ...(typeSummary ? [`Confirmed by duration: ${typeSummary}`] : []),
+  ];
+  return {
+    text: lines.join('\n'),
     reply_markup: {
       inline_keyboard: [
         [
-          { text: `${enabled ? '✓ ' : ''}On`, callback_data: 'dg:1' },
-          { text: `${!enabled ? '✓ ' : ''}Off`, callback_data: 'dg:0' },
+          { text: `${stats.days === 7 ? '✓ ' : ''}7d`, callback_data: 'hub:stats:7' },
+          { text: `${stats.days === 30 ? '✓ ' : ''}30d`, callback_data: 'hub:stats:30' },
+          { text: `${stats.days === 90 ? '✓ ' : ''}90d`, callback_data: 'hub:stats:90' },
         ],
+        [{ text: '← Hub', callback_data: 'hub:home' }],
+      ],
+    },
+  };
+}
+
+/** Live System Health & Diagnostics screen (DD-49). */
+export function healthMessage(data: HealthViewData) {
+  const gcalLine = !data.googleReady
+    ? 'Google Calendar: not configured'
+    : data.googleOk === true
+      ? `Google Calendar: OK (${data.calendarIds.length} calendar${data.calendarIds.length === 1 ? '' : 's'})`
+      : data.googleOk === false
+        ? `Google Calendar: ERROR (${data.googleError ?? 'unavailable'})`
+        : `Google Calendar: configured (${data.calendarIds.length} calendar${data.calendarIds.length === 1 ? '' : 's'})`;
+  const cronLine = data.telemetry.lastCronOkAt
+    ? (() => {
+        const minsAgo = Math.max(0, Math.round((data.nowMs - data.telemetry.lastCronOkAt) / MINUTE_MS));
+        const at = formatInZone(data.telemetry.lastCronOkAt, HOST_TIME_ZONE).slice(11);
+        return `Last cron heartbeat: ${at} ${HOST_TIME_ZONE_LABEL} (${minsAgo}m ago)`;
+      })()
+    : 'Last cron heartbeat: not recorded yet';
+  const lines = [
+    'System health & sync',
+    '',
+    gcalLine,
+    `Resend email: ${data.resendReady ? 'configured' : 'missing key'}`,
+    `Telegram bot: ${data.telegramReady ? 'configured' : 'missing config'}`,
+    `Manage links secret: ${data.manageSecretReady ? 'configured' : 'legacy random tokens'}`,
+    cronLine,
+    `Alert state: ${data.telemetry.gcalAlertActive ? 'Google outage active' : 'Normal'}`,
+    '',
+    `Upcoming: ${data.upcomingCounts.pending} pending · ${data.upcomingCounts.confirmed} confirmed`,
+    `Active invite links: ${data.activeLinks} · Pending busy sync: ${data.unresolvedBusyCount}`,
+    `Quiet hours: ${data.quiet.enabled ? `On (${formatBusyMinutes(data.quiet.startMin)}–${formatBusyMinutes(data.quiet.endMin)})` : 'Off'} · Pin bar: ${data.pinnedActive ? 'On' : 'Off'}`,
+  ];
+  return {
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
         [
-          { text: `${hour === 7 ? '✓ ' : ''}07:00`, callback_data: 'dgh:7' },
-          { text: `${hour === 8 ? '✓ ' : ''}08:00`, callback_data: 'dgh:8' },
-          { text: `${hour === 9 ? '✓ ' : ''}09:00`, callback_data: 'dgh:9' },
+          { text: 'Sync Calendar now', callback_data: 'hub:sync' },
+          { text: 'Refresh', callback_data: 'hub:health' },
         ],
-        [{ text: 'Send preview', callback_data: 'dg:test' }],
+        [{ text: '← Hub', callback_data: 'hub:home' }],
       ],
     },
   };
@@ -710,23 +1202,29 @@ function briefKeyboard(b: Pick<BookingRow, 'start_utc' | 'meet_url'>) {
   };
 }
 
-// The /notice menu (DD-31): the current notice and one row of four buttons; the current one starts with a check mark.
-function noticeMenu(current: NoticeHours) {
+// The /notice menu (DD-31, DD-49): the current notice and one row of four buttons; the current one starts with a check mark.
+export function noticeMenuMessage(current: NoticeHours, withHubBack = false) {
   const buttons = NOTICE_HOURS_CHOICES.map((h) => ({ text: `${h === current ? '✓ ' : ''}${h}h`, callback_data: `n:${h}` }));
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [buttons];
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
   return {
     text: `Booking notice is now ${noticeText(current)}. Pick a new value:`,
-    reply_markup: { inline_keyboard: [buttons] },
+    reply_markup: { inline_keyboard: rows },
   };
 }
+const noticeMenu = (current: NoticeHours) => noticeMenuMessage(current, false);
 
-// The /cap menu (Phase 2): the current daily cap and one row of six buttons; the current one starts with a check mark.
-function capMenu(current: DailyCap) {
+// The /cap menu (Phase 2, DD-49): the current daily cap and one row of six buttons; the current one starts with a check mark.
+export function capMenuMessage(current: DailyCap, withHubBack = false) {
   const buttons = DAILY_CAP_CHOICES.map((c) => ({ text: `${c === current ? '✓ ' : ''}${c}`, callback_data: `c:${c}` }));
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [buttons];
+  if (withHubBack) rows.push([{ text: '← Hub', callback_data: 'hub:home' }]);
   return {
     text: `Daily cap is now ${capText(current)}. Pick a new value:`,
-    reply_markup: { inline_keyboard: [buttons] },
+    reply_markup: { inline_keyboard: rows },
   };
 }
+const capMenu = (current: DailyCap) => capMenuMessage(current, false);
 
 function pausedNotice(reason: string) {
   const text = reason ? `Bookings are now paused.\nMessage: ${reason}` : 'Bookings are now paused.';
@@ -739,12 +1237,16 @@ function pausedNotice(reason: string) {
 const MAX_ACTIVE_LINKS_TEXT = 3900;
 const MAX_CALLBACK_DATA = 64;
 
-/** Formats active invite links and per-link inline Revoke buttons for `/links` (Phase 5). */
-export function activeLinksMessage(links: readonly InviteLinkRow[], siteUrl: string) {
+/** Formats active invite links and per-link inline Revoke buttons for `/links` (Phase 5, DD-49). */
+export function activeLinksMessage(links: readonly InviteLinkRow[], siteUrl: string, withHubBack = false) {
   if (links.length === 0) {
     return {
       text: 'No active invite links. Create one with /link <15|30|45|60> [vip].',
-      reply_markup: { inline_keyboard: [] as Array<Array<{ text: string; callback_data: string }>> },
+      reply_markup: {
+        inline_keyboard: withHubBack
+          ? [[{ text: 'New link', callback_data: 'hub:link' }, { text: '← Hub', callback_data: 'hub:home' }]]
+          : ([] as Array<Array<{ text: string; callback_data: string }>>),
+      },
     };
   }
   const base = siteUrl.replace(/\/$/, '');
@@ -778,6 +1280,12 @@ export function activeLinksMessage(links: readonly InviteLinkRow[], siteUrl: str
     }
   }
   if (omitted > 0) lines.push(`… (${omitted} more)`);
+  if (withHubBack) {
+    keyboard.push([
+      { text: 'New link', callback_data: 'hub:link' },
+      { text: '← Hub', callback_data: 'hub:home' },
+    ]);
+  }
   return {
     text: lines.join('\n'),
     reply_markup: { inline_keyboard: keyboard },
@@ -1234,17 +1742,28 @@ const NO_PREVIEW = { link_preview_options: { is_disabled: true } };
 const replyParams = (replyTo?: number) =>
   replyTo === undefined ? {} : { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } };
 
+async function quietParams(env: Env, nowMs: number = Date.now()): Promise<Record<string, unknown>> {
+  const q = await getQuietHoursSettings(env.DB);
+  return isInQuietHours(q, nowMs) ? { disable_notification: true } : {};
+}
+
 // The C11 functions over one transport; `ready` false → every call returns without a call, error or log (P11).
 function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
   return {
-    async notifyNew(env, b) {
+    async notifyNew(env, b, opts) {
       if (!ready(env)) return;
-      const text = [...requestBlocks(b), expiryHint(b, Date.now())].join('\n\n');
+      const nowMs = Date.now();
+      const [history, quiet] = await Promise.all([
+        guestPastBookingSummary(env.DB, b.guest_email, b.public_id, nowMs),
+        opts?.silent !== undefined ? Promise.resolve(opts.silent ? { disable_notification: true } : {}) : quietParams(env, nowMs),
+      ]);
+      const text = [...requestBlocks(b, undefined, history), expiryHint(b, nowMs)].join('\n\n');
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         text,
         reply_markup: keyboard(b, true),
         ...NO_PREVIEW,
+        ...quiet,
       })) as { message_id?: unknown } | null;
       const id = sent?.message_id;
       if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Telegram sendMessage failed');
@@ -1395,9 +1914,47 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
         ...NO_PREVIEW,
       });
     },
-    async sendText(env, text, replyTo) {
+    async sendText(env, text, replyTo, opts) {
       if (!ready(env)) return;
-      await api(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, text, ...NO_PREVIEW, ...replyParams(replyTo) });
+      const quiet = opts?.honorQuietHours ? await quietParams(env) : {};
+      await api(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, text, ...NO_PREVIEW, ...replyParams(replyTo), ...quiet });
+    },
+    async sendMarkup(env, text, replyMarkup, replyTo, opts) {
+      if (!ready(env)) return null;
+      const quiet = opts?.disableNotification
+        ? { disable_notification: true }
+        : opts?.honorQuietHours
+          ? await quietParams(env)
+          : {};
+      const sent = (await api(env, 'sendMessage', {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text,
+        reply_markup: replyMarkup,
+        ...NO_PREVIEW,
+        ...replyParams(replyTo),
+        ...quiet,
+      })) as { message_id?: unknown } | null;
+      return typeof sent?.message_id === 'number' && Number.isSafeInteger(sent.message_id) ? sent.message_id : null;
+    },
+    async editMarkup(env, messageId, text, replyMarkup) {
+      if (!ready(env)) return false;
+      const res = await api(env, 'editMessageText', {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: messageId,
+        text,
+        reply_markup: replyMarkup,
+        ...NO_PREVIEW,
+      });
+      return res !== null;
+    },
+    async pinMessage(env, messageId) {
+      if (!ready(env)) return false;
+      const res = await api(env, 'pinChatMessage', {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        message_id: messageId,
+        disable_notification: true,
+      });
+      return res !== null;
     },
     async answerCallback(env, callbackQueryId, text) {
       if (!ready(env)) return;
@@ -1440,9 +1997,10 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
     },
     async sendPreCallBrief(env, b, nowMs = Date.now()) {
       if (!ready(env)) return;
+      const history = await guestPastBookingSummary(env.DB, b.guest_email, b.public_id, nowMs);
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
-        text: formatPreCallBrief(b, nowMs),
+        text: formatPreCallBrief(b, nowMs, history),
         reply_markup: briefKeyboard(b),
         ...NO_PREVIEW,
         ...replyParams(b.tg_message_id ?? undefined),
@@ -1452,6 +2010,7 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
     },
     async sendExpiryReminder(env, b, nowMs = Date.now()) {
       if (!ready(env)) return;
+      const quiet = await quietParams(env, nowMs);
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: formatExpiryReminder(b, nowMs),
@@ -1465,25 +2024,36 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
         },
         ...NO_PREVIEW,
         ...replyParams(b.tg_message_id ?? undefined),
+        ...quiet,
       })) as { message_id?: unknown } | null;
       const id = sent?.message_id;
       if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Telegram sendMessage failed');
     },
     async sendMorningAgenda(env, data, nowMs = Date.now(), replyTo) {
       if (!ready(env)) return;
+      const quiet = replyTo === undefined ? await quietParams(env, nowMs) : {};
+      type AgendaBtn = { text: string; callback_data?: string; url?: string };
+      const rows: AgendaBtn[][] = [];
+      const nextMeet = data.confirmedToday.find((b) => safeHttpUrl(b.meet_url));
+      if (nextMeet) {
+        const meetUrl = safeHttpUrl(nextMeet.meet_url)!;
+        const hhmm = formatInZone(nextMeet.start_utc, HOST_TIME_ZONE).slice(11);
+        rows.push([{ text: `Join next Meet (${hhmm})`, url: meetUrl }]);
+      }
+      rows.push([
+        { text: 'Upcoming calls', callback_data: 'hub:up' },
+        { text: '+ Block busy', callback_data: 'b:d:0' },
+      ]);
+      if (data.paused) {
+        rows.push([{ text: 'Resume bookings', callback_data: 'p:0' }]);
+      }
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         text: formatMorningAgenda(data, nowMs),
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: 'Upcoming calls', callback_data: 'hub:up' },
-              { text: '+ Block busy', callback_data: 'b:d:0' },
-            ],
-          ],
-        },
+        reply_markup: { inline_keyboard: rows },
         ...NO_PREVIEW,
         ...replyParams(replyTo),
+        ...quiet,
       })) as { message_id?: unknown } | null;
       const id = sent?.message_id;
       if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Telegram sendMessage failed');
@@ -1498,19 +2068,25 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
       const msg = digestMenuMessage(enabled, hour);
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
-    async notifyVipConfirmed(env, b, label) {
+    async notifyVipConfirmed(env, b, label, opts) {
       if (!ready(env)) return;
       const call = findCallType(b.type);
       if (!call) throw new Error(`unknown call type ${b.type}`);
+      const nowMs = Date.now();
+      const [history, quiet] = await Promise.all([
+        guestPastBookingSummary(env.DB, b.guest_email, b.public_id, nowMs),
+        opts?.silent !== undefined ? Promise.resolve(opts.silent ? { disable_notification: true } : {}) : quietParams(env, nowMs),
+      ]);
       const shownLabel = label?.trim() || call.name;
       const heading = `VIP call booked & confirmed · ${shownLabel}, ${call.minutes} min`;
       const footer = `Confirmed automatically via VIP link. Invite with Meet link sent to ${b.guest_email}.`;
-      const text = [...requestBlocks(b, heading), footer].join('\n\n');
+      const text = [...requestBlocks(b, heading, history), footer].join('\n\n');
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         text,
         reply_markup: briefKeyboard(b),
         ...NO_PREVIEW,
+        ...quiet,
       })) as { message_id?: unknown } | null;
       const id = sent?.message_id;
       if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Telegram sendMessage failed');
@@ -1624,6 +2200,9 @@ export const {
   editPending,
   editBusyClosed,
   sendText,
+  sendMarkup,
+  editMarkup,
+  pinMessage,
   sendPreCallBrief,
   sendExpiryReminder,
   sendMorningAgenda,

@@ -254,11 +254,13 @@ describe('O1 Control Hub (/start, /status) & unknown slash commands', () => {
     expect(allCallbacks(kbOf(first))).toEqual([
       'hub:up',
       'b:d:0',
+      'hub:sync',
       'hub:notice',
       'hub:cap',
       'hub:pause',
       'hub:link',
       'hub:slots',
+      'hub:more',
     ]);
     expect(calls[0].body).not.toContain('parse_mode');
 
@@ -334,7 +336,7 @@ describe('O2 /upcoming ordering, empty state, truncation & actions', () => {
   it('OH4 /upcoming handles empty state and Refresh button edits in place', async () => {
     await hook(msg('/upcoming'));
     expect(bot()[0].text).toBe('No upcoming calls or waiting requests.');
-    expect(allCallbacks(kbOf(bot()[0]))).toEqual(['hub:up']);
+    expect(allCallbacks(kbOf(bot()[0]))).toEqual(['hub:up', 'hub:sync', 'hub:home']);
 
     // Pressing Refresh (hub:up) on /upcoming edits in place
     calls = [];
@@ -410,17 +412,27 @@ describe('O2 /upcoming ordering, empty state, truncation & actions', () => {
       [
         { text: 'Approve #1', callback_data: 'a:p-urgent:r0' },
         { text: 'Decline #1', callback_data: 'd:p-urgent:r0' },
+        { text: 'Info #1', callback_data: 'uv:p-urgent:0' },
       ],
       [
         { text: 'Approve #2', callback_data: 'a:p-later:r0' },
         { text: 'Decline #2', callback_data: 'd:p-later:r0' },
+        { text: 'Info #2', callback_data: 'uv:p-later:0' },
       ],
       [
         { text: 'Meet #1', url: 'https://meet.google.com/xyz-uvwx-yz1' },
+        { text: 'Info #1', callback_data: 'uv:c-soon:0' },
         { text: 'Cancel #1', callback_data: 'hc:c-soon:r0' },
       ],
-      [{ text: 'Cancel #2', callback_data: 'hc:c-late:r0' }],
-      [{ text: 'Refresh', callback_data: 'hub:up' }],
+      [
+        { text: 'Info #2', callback_data: 'uv:c-late:0' },
+        { text: 'Cancel #2', callback_data: 'hc:c-late:r0' },
+      ],
+      [
+        { text: 'Refresh', callback_data: 'hub:up' },
+        { text: 'Sync', callback_data: 'hub:sync' },
+        { text: '← Hub', callback_data: 'hub:home' },
+      ],
     ]);
   });
 
@@ -457,8 +469,8 @@ describe('O2 /upcoming ordering, empty state, truncation & actions', () => {
     const rendered = upcomingCallsMessage({ pending: [], confirmed: many.slice(0, 15), confirmedTotal: 20 }, NOW);
     expect(rendered.text.length).toBeLessThanOrEqual(3900);
     expect(rendered.text).toMatch(/… \(\d+ more\)/);
-    // Max 10 booking rows + 1 Refresh row = 11 rows total
-    expect(rendered.reply_markup.inline_keyboard.length).toBeLessThanOrEqual(11);
+    // Max 10 booking rows + 1 nav row + 1 Sync/Hub row = 12 rows total
+    expect(rendered.reply_markup.inline_keyboard.length).toBeLessThanOrEqual(12);
   });
 
   it('OH7 Approve and 2-step Decline from /upcoming update the original card AND redraw /upcoming in place', async () => {
@@ -838,11 +850,12 @@ describe('O5 Interactive /link, /off, /clear pickers & today/tomorrow date short
 });
 
 describe('O6 setMyCommands script, callback_data <= 64 bytes & plain-text safety', () => {
-  it('OH22 registerTelegramCommands sends all 16 host commands to all_private_chats and never leaks token on failure', async () => {
+  it('OH22 registerTelegramCommands sends all 19 host commands to all_private_chats (when no chatId) and never leaks token on failure', async () => {
     expect(TELEGRAM_COMMANDS.map((c) => c.command)).toEqual([
       'status',
       'upcoming',
       'busy',
+      'sync',
       'slots',
       'link',
       'links',
@@ -855,6 +868,8 @@ describe('O6 setMyCommands script, callback_data <= 64 bytes & plain-text safety
       'clear',
       'troubleshoot',
       'digest',
+      'quiet',
+      'stats',
       'help',
     ]);
     for (const c of TELEGRAM_COMMANDS) {
@@ -871,7 +886,7 @@ describe('O6 setMyCommands script, callback_data <= 64 bytes & plain-text safety
       capturedBody = String(init?.body ?? '');
       return Response.json({ ok: true, result: true });
     }) as typeof fetch);
-    expect(count).toBe(16);
+    expect(count).toBe(19);
     expect(capturedUrl).toBe(`https://api.telegram.org/bot${secretToken}/setMyCommands`);
     expect(JSON.parse(capturedBody)).toEqual({
       commands: TELEGRAM_COMMANDS,
@@ -1113,7 +1128,7 @@ describe('O7 Hardening regressions (Host Cancel reply/DB recovery, revision-boun
     expect(String(bot()[0].text)).toContain('#10 ·');
     expect(String(bot()[0].text)).not.toContain('#11 ·');
     expect(allCallbacks(kbOf(bot()[0]))).toContain('hub:up:1');
-    expect(kbOf(bot()[0]).length).toBe(11); // 10 booking rows + 1 nav row
+    expect(kbOf(bot()[0]).length).toBe(12); // 10 booking rows + 1 nav row + 1 Sync/Hub row
 
     // Page 2 shows #11 and #12 WITH Cancel #11 button + <- Prev (hub:up:0)
     calls = [];

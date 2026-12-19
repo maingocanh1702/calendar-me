@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.3.0] - 2026-12-19
+
+### Added
+
+- **Telegram Ops Bot v2 (Zero New SQL Migrations):**
+  - **Tabbed Edit-in-Place Control Hub & `More ▾` Menu:** `/start` and `/status` render a 3×3 Control Hub (`Upcoming calls`, `+ Block busy`, `Sync` | `Notice`, `Cap`, `Pause`/`Resume` | `New link`, `Open slots`, `More ▾`) where `More ▾` and all sub-menus edit the Hub message in place with `← Hub` navigation preserved across edits (reducing chat clutter while keeping `/link` and `/busy` pickers as fresh messages for idempotent PKs).
+  - **`/upcoming` Full Booking Detail View (`Info #N`):** Tap `Info #N` on any waiting request or confirmed call to inspect the full topic, guest email, co-attendees, profile link, and returning-guest history in place — with Approve/Decline or Join Meet/Cancel actions and `← Upcoming` / `← Hub` navigation.
+  - **On-Demand `/sync` & Proactive Google Calendar Outage Alerts:** Run `/sync` or tap `Sync` in the Hub / `/upcoming` to reconcile external Google Calendar deletions into D1 immediately. The 15-minute cron now alerts immediately on `GoogleAuthError` (revoked/expired refresh token) or after 2+ consecutive failing ticks on transient 5xx/429 outages (rate-limited with a 6-hour cooldown), and sends one recovery notice when sync succeeds again.
+  - **Private Owner Command Menu (`BotCommandScopeChat`):** `npm run telegram:commands` expands to 19 commands and, when `TELEGRAM_CHAT_ID` is provided, scopes commands exclusively to the owner's private chat while clearing `default` and `all_private_chats` public scopes so non-owners see no admin commands.
+  - **Opt-in Quiet Hours (`/quiet`):** Configurable in `src/config.ts` (`defaultQuietStartMin`/`defaultQuietEndMin`, default Off `23:00–07:30` host time) and toggled via `/quiet [on|off|HH:MM-HH:MM]` or Hub → `More ▾`. Silences non-urgent notifications (`disable_notification: true`) overnight while keeping urgent Pre-call Briefs and direct host replies loud.
+  - **Pinned Live Status Bar (`/pin`):** Pins a compact 2-line live status banner at the top of your Telegram chat (`🟢 Open` / `⏸ Paused`, pending count, today's next call, notice, cap, digest, last updated), silently auto-refreshed on mutations and cron ticks (zero API calls when unpinned); tapping `Open Hub` opens a fresh Hub without overwriting the pin.
+  - **Timed Auto-Resume Pause & Richer Morning Agenda:** `/pause [24h|3d|7d|tomorrow] [reason]` (and inline `Timed pause` presets) automatically reopen bookings when the timer elapses (both on read and via cron notification). Morning Agenda now includes a `Join next Meet (HH:MM)` URL button when today has a confirmed call and a pause reminder + `Resume bookings` button when paused.
+  - **Interactive `/hours`, `/slots` & `/troubleshoot` Pickers:** No-arg `/hours` opens a 7-day date picker → 5-preset window picker; `/slots` attaches a `30m/60m × 3d/7d/14d` in-place switcher; Hub → `More ▾` → `Troubleshoot` opens a 7-day date picker with `30m/60m` toggle.
+  - **Returning-Guest Past-Call Context:** Request Cards, VIP notices, Pre-call Briefs, and `/upcoming` Info views show `Returning guest · N past calls (last: ...)` for guests with prior completed confirmed calls.
+  - **Booking Stats (`/stats [7|30|90]`) & Live Diagnostics (`/health`):** View booking volume, approval rate, reschedules, invite-link bookings, and duration splits, plus live Google Calendar probe, last cron heartbeat, and alert status without leaking secrets.
+- **Tests:**
+  - Added `test/telegram-ops-v2.test.ts` (16 tests) and updated `test/telegram-ops-hub.test.ts`, expanding the suite to **39 test files / 1,314 tests**.
+
 ## [v2.2.1] - 2026-12-19
 
 ### Changed

@@ -334,13 +334,13 @@ curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
 curl -sS "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
 ```
 
-Register all 16 host-ops commands in Telegram's slash-command menu using the included helper script:
+Register all 19 host-ops commands in Telegram's slash-command menu, privately scoped to your owner chat (`BotCommandScopeChat`, clearing public scopes so strangers see no admin commands):
 
 ```sh
-TELEGRAM_BOT_TOKEN="$BOT_TOKEN" npm run telegram:commands
+TELEGRAM_BOT_TOKEN="$BOT_TOKEN" TELEGRAM_CHAT_ID="<YOUR_CHAT_ID>" npm run telegram:commands
 ```
 
-Expected: `Registered 16 Telegram bot commands (all_private_chats).`
+Expected: `Registered 19 Telegram bot commands (owner chat only (BotCommandScopeChat)).`
 
 Clear your temporary shell variables after verifying:
 
@@ -352,19 +352,24 @@ unset BOT_TOKEN WEBHOOK_SECRET
 
 | Command | Example | Effect |
 |---|---|---|
-| `/start` / `/status` | `/status` | Open the interactive **Control Hub** (open/paused status, notice, daily cap, digest schedule, upcoming counts, overrides, busy blocks & quick action buttons) |
-| `/upcoming` | `/upcoming` | List waiting requests (`Approve` / `Decline`) and confirmed upcoming calls (`Join Google Meet` / `Cancel call` with optional personal note) |
+| `/start` / `/status` | `/status` | Open the 3×3 **Tabbed Control Hub** (open/paused status, notice, cap, digest, upcoming counts, overrides, busy blocks & edit-in-place `More ▾` tabs) |
+| `/upcoming` | `/upcoming` | List waiting requests (`Approve` / `Decline` / `Info`) and confirmed upcoming calls (`Meet` / `Info` / `Cancel`) with full detail drill-down & `Sync` |
 | `/busy [...]` | `/busy today 14:00-16:00 Focus` | Block personal busy time on Google Calendar as an opaque private event (no args opens the interactive picker; supports `--daily N`, `--weekdays`, `--weekly N`, and `/busy list`) |
+| `/sync` | `/sync` | Run Google Calendar → D1 reconciliation on demand right away |
 | `/digest [...]` | `/digest 8` | Configure the daily Morning Agenda digest (`on`, `off`, hour `0..23`, `test`, or no args for inline menu) |
+| `/quiet [...]` | `/quiet 23:00-07:30` | Configure opt-in Quiet Hours (`on`, `off`, `HH:MM-HH:MM`, or no args for inline menu; silences non-urgent alerts overnight while keeping Pre-call Briefs loud) |
+| `/pin` | `/pin` | Pin or refresh the auto-updating 2-line **Pinned Live Status Bar** at the top of the chat |
+| `/stats [7\|30\|90]` | `/stats 30` | Show booking volume, approval ratio, reschedules, invite-link count & duration splits |
+| `/health` | `/health` | Live system health check: Google Calendar probe, subsystem config, last cron heartbeat & alert state |
 | `/notice [1\|6\|12\|24]` | `/notice 6` | Change minimum booking notice (no arg opens inline button menu) |
 | `/cap [1..6]` | `/cap 2` | Change daily call cap (no arg opens inline button menu) |
-| `/pause [reason]` | `/pause Travelling until Friday` | Pause new bookings immediately (optional public banner message, max 200 chars) |
+| `/pause [dur] [reason]` | `/pause 24h Travelling` | Pause new bookings manually or with timed auto-resume (`24h`, `3d`, `7d`, `tomorrow`; optional public banner message ≤ 200 chars) |
 | `/resume` | `/resume` | Reopen bookings |
 | `/off [date]` | `/off tomorrow` | Close a specific date within the booking horizon (no arg opens 7-day inline picker; supports `today`, `tomorrow`, `YYYY-MM-DD`) |
-| `/hours <date> ...` | `/hours tomorrow 10:00-12:00,14:00-16:00` | Override hours for a date (supports split windows on `:00`/`:30` boundaries) |
+| `/hours [date ...]` | `/hours tomorrow 10:00-12:00,14:00-16:00` | Override hours for a date (no arg opens interactive 7-day + 5-preset picker; supports split windows on `:00`/`:30` boundaries) |
 | `/clear [date]` | `/clear 2027-01-15` | Restore default hours for a date (no arg opens active overrides picker) |
 | `/troubleshoot [date] [mins]` | `/troubleshoot tomorrow 60` | Show why every slot on a day is `FREE` or blocked (`CALENDAR_BUSY`, `DAILY_CAP`, `MIN_NOTICE`, etc.) |
-| `/slots [mins] [days]` | `/slots 30 5` | Format open times as copy-pasteable text with booking link |
+| `/slots [mins] [days]` | `/slots 30 5` | Format open times as copy-pasteable text with an inline `30m/60m × 3d/7d/14d` switcher |
 | `/link [mins] [vip]` | `/link 60 vip` | Mint a single-use 14-day `/invite?code=...` link (no arg opens 1-tap type picker; `vip` = instant auto-approve + bypass notice) |
 | `/links` | `/links` | List active unused invite links with inline **Revoke** buttons |
 | `/help` | `/help` | Display all commands |
@@ -446,6 +451,7 @@ Once enabled, every merge to `main` (and any manual **Run workflow** click) runs
 
 ## Operations & Known Limits
 
+- **Upgrading to v2.3.0:** Zero new SQL migrations required! Simply deploy (`npx wrangler deploy` or merge to `main`) and re-run `TELEGRAM_BOT_TOKEN="$BOT_TOKEN" TELEGRAM_CHAT_ID="<YOUR_CHAT_ID>" npm run telegram:commands` to register all 19 commands privately to your chat (`BotCommandScopeChat`).
 - **Upgrading to v2.2.0:** Run `npx wrangler d1 migrations apply DB --remote` (applies `0007`–`0009`) **before** `npx wrangler deploy` (or let GitHub Actions `deploy.yml` run it automatically on merge), then refresh your Telegram slash commands via `TELEGRAM_BOT_TOKEN=... npm run telegram:commands` (Step 9). Existing bookings remain valid.
 - **Redeploying:** Any change to `src/config.ts`, `public/_headers`, `wrangler.toml` `[vars]`, or code requires `npx wrangler deploy`. Secret updates via `npx wrangler secret put` take effect immediately.
 - **Rollback:** Run `npx wrangler deployments list`, then `npx wrangler rollback <VERSION_ID>`.

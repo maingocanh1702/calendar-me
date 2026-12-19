@@ -181,6 +181,13 @@ export const EXPIRY_REMIND_MIN_AGE_MS = SITE_CONFIG.schedule.expiryRemindMinAgeH
 /** Default local host hour (0..23 in HOST_TIME_ZONE) for the Morning Agenda Telegram digest. */
 export const DEFAULT_DIGEST_HOUR = SITE_CONFIG.schedule.defaultDigestHour;
 
+/** Default Telegram Quiet Hours window in HOST_TIME_ZONE (opt-in via `/quiet`). */
+export const DEFAULT_QUIET_START_MIN = SITE_CONFIG.schedule.defaultQuietStartMin;
+export const DEFAULT_QUIET_END_MIN = SITE_CONFIG.schedule.defaultQuietEndMin;
+
+/** Minimum interval between proactive Google Calendar outage alerts in cron (6 hours). */
+export const GCAL_ALERT_COOLDOWN_MS = 6 * HOUR_MS;
+
 /** Booking and dev_outbox retention period before cron cleanup. */
 export const RETENTION_DAYS = SITE_CONFIG.schedule.retentionDays;
 export const RETENTION_MS = RETENTION_DAYS * DAY_MS;

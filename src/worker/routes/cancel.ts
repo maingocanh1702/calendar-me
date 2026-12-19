@@ -3,6 +3,7 @@ import { bookingByPublicId, cancelConfirmed, cancelPending, type BookingRow, typ
 import { isDev, json, type Env } from '../lib/env';
 import { googleFor } from '../lib/google';
 import { clean, errorName, readBodyText, safeEqual, sameOrigin, sha256Hex } from '../lib/security';
+import { refreshPinnedStatusBar } from '../lib/pinned-status';
 import { hostSlot, telegramFor } from '../lib/telegram';
 
 const MAX_BODY_BYTES = 20_000;
@@ -89,11 +90,16 @@ async function tellOwner(env: Env, request: Request, was: 'pending' | 'confirmed
       console.error(`cancel ${done.public_id}: ${what} failed (${errorName(error)})`);
     }
   };
-  if (was === 'pending') return attempt('telegram edit', () => tg.editStatus(env, done, 'cancelled', shown));
+  if (was === 'pending') {
+    await attempt('telegram edit', () => tg.editStatus(env, done, 'cancelled', shown));
+    await refreshPinnedStatusBar(env, tg, Date.now());
+    return;
+  }
   await attempt('telegram edit', () => tg.editStatus(env, done, 'cancelled'));
   await attempt('telegram notice', async () => {
     const slot = hostSlot(done);
     const text = `${done.guest_name} cancelled ${slot.times} on ${slot.day}${shown ? `\n${shown}` : ''}`;
-    await tg.sendText(env, text, done.tg_message_id ?? undefined);
+    await tg.sendText(env, text, done.tg_message_id ?? undefined, { honorQuietHours: true });
   });
+  await refreshPinnedStatusBar(env, tg, Date.now());
 }

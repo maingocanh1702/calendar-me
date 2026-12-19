@@ -1,6 +1,6 @@
 {
   "name": "calendar-me",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Calendar Me — a free, self-hosted, approval-first Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram ops, and Resend email.",
   "license": "MIT",
   "type": "module",

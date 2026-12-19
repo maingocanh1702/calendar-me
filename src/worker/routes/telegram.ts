@@ -30,12 +30,14 @@ import {
 } from '../../data/meet';
 import { noticeText } from '../../data/reply-window';
 import {
+  addCalendarDays,
   buildBusyRecurrence,
   buildCustomWeeklyRecurrence,
   BUSY_DEFAULT_TITLE,
   BUSY_DRAFT_TTL_MS,
   cleanBusyTitle,
   expandBusyOccurrences,
+  formatBusyMinutes,
   formatBusySummaryLine,
   isoWeekdayOf,
   parseBusyCommand,
@@ -46,10 +48,12 @@ import {
 } from '../lib/busy-rules';
 import {
   activateBusyBlock,
+  activeInviteLinkCount,
   activeRowsBetween,
   bindBusyPickerOpMessage,
   bookingByPublicId,
   bookingByTgMessage,
+  bookingStatsSince,
   busyBlockByDedupKey,
   busyBlockByPublicId,
   busyBlockByTgMessage,
@@ -84,6 +88,7 @@ import {
   finishBusyDraftCancel,
   finishDecision,
   finishHostCancelDraft,
+  guestPastBookingSummary,
   HOST_CANCEL_DRAFT_TTL_MS,
   hostCancelDraftByMessage,
   inviteLinkByCode,
@@ -124,15 +129,21 @@ import {
   type InviteLinkRow,
 } from '../lib/db';
 import { isDev, json, type Env } from '../lib/env';
-import { busyEventIdFor, GoogleError, googleFor, type ManageUrls } from '../lib/google';
+import { busyEventIdFor, GoogleAuthError, GoogleError, googleFor, type ManageUrls } from '../lib/google';
 import { declinedEmail, hostCancelledEmail, MailError, sendMail } from '../lib/mail';
 import { sendMail as sendDevMail } from '../lib/mail.fake';
+import { createOrRefreshPinnedStatusBar, refreshPinnedStatusBar } from '../lib/pinned-status';
+import { reconcileGoogleCalendar } from '../lib/reconcile';
 import { clean, errorName, manageToken, manageUrlsFor, randomId, resolveManageSecret, safeEqual, sha256Hex } from '../lib/security';
 import {
   clearDateOverride,
   getDateOverrides,
+  getHealthTelemetry,
   getHostSettings,
   getNoticeHours,
+  getPauseUntilUtc,
+  getPinnedStatusMessageId,
+  getQuietHoursSettings,
   readDigestSettings,
   setBookingsPaused,
   setDailyCap,
@@ -141,14 +152,35 @@ import {
   setDigestEnabled,
   setDigestHour,
   setNoticeHours,
+  setQuietHoursEnabled,
+  setQuietHoursWindow,
 } from '../lib/settings';
 import { explainDaySlots, type SlotExplanation } from '../lib/slots';
 import {
+  activeLinksMessage,
+  busyListMessage,
+  capMenuMessage,
   capText,
+  clearOverridesMessage,
+  digestMenuMessage,
   formatDigestHour,
   formatHostDayLabel,
+  healthMessage,
   hostSlot,
+  HOURS_PRESETS,
+  hoursDatePickerMessage,
+  hoursPresetPickerMessage,
+  hubMoreMenuMessage,
+  noticeMenuMessage,
+  offPickerMessage,
+  quietHoursMenuMessage,
+  slotsKeyboard,
+  statsMessage,
   telegramFor,
+  timedPauseMenuMessage,
+  troubleshootDatePickerMessage,
+  troubleshootResultKeyboard,
+  upcomingDetailMessage,
   type MorningAgendaData,
   type OverlapBooking,
   type Telegram,
@@ -190,6 +222,19 @@ const DIGEST_EMPTY_TEXT = 'No confirmed calls today and no waiting requests.';
 const DIGEST_READ_ERROR = 'Couldn’t read digest settings right now, try again.';
 const DIGEST_HOUR_ARG_RE = /^(\d{1,2})(?::00)?$/;
 const DIGEST_HOUR_CB_RE = /^dgh:(\d{1,2})$/;
+const QUIET_HINT = 'Use /quiet [on|off|HH:MM-HH:MM], for example /quiet on or /quiet 23:00-07:30.';
+const QUIET_WINDOW_ARG_RE = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/;
+const STATS_HINT = 'Use /stats [7|30|90], for example /stats 30.';
+const TIMED_PAUSE_TOKEN_RE = /^(?:(\d{1,2})(h|d)|tomorrow)$/i;
+const HUB_STATS_CB_RE = /^stats:(7|30|90)$/;
+const UPCOMING_VIEW_CB_RE = /^uv:([^:]+):(\d{1,3})$/;
+const QUIET_TOGGLE_CB_RE = /^qh:([01])$/;
+const QUIET_WIN_CB_RE = /^qhw:(\d{1,4}):(\d{1,4})$/;
+const PAUSE_TIMED_CB_RE = /^pt:(1d|3d|7d|0)$/;
+const HOURS_DATE_CB_RE = /^hr:d:(\d{4}-\d{2}-\d{2})$/;
+const HOURS_PRESET_CB_RE = /^hr:p:(\d{4}-\d{2}-\d{2}):([a-z]+)$/;
+const SLOTS_SWITCH_CB_RE = /^sl:(30|60):(3|7|14)$/;
+const TS_PICK_CB_RE = /^ts:(\d{4}-\d{2}-\d{2}):(30|60)$/;
 const PAUSE_TOO_LONG = `Pause message must be at most ${PAUSE_MESSAGE_MAX} characters.`;
 const INVITE_CODE_BYTES = 16; // 16-byte base64url random token (22 chars; Phase 5)
 const ACTIVE_LINKS_LIMIT = 20;
@@ -239,21 +284,26 @@ const HELP_TEXT = [
   'Available commands:',
   '/start — Open the Control Hub dashboard',
   '/status — Current settings, overrides, busy blocks, upcoming calls and quick buttons',
-  '/upcoming — List waiting requests and confirmed upcoming calls with actions',
+  '/upcoming — List waiting requests and confirmed upcoming calls with actions & Info',
   '/busy [date|repeat] [HH:MM-HH:MM|all] [task] — Block busy time (or open picker)',
   '/busy list — List and remove active busy blocks',
+  '/sync — Reconcile Google Calendar deletions into D1 now',
   '/notice [1|6|12|24] — Set minimum booking notice (hours)',
   '/cap [1..6] — Set max calls per day',
-  '/pause [reason] — Pause new bookings',
+  '/pause [24h|3d|7d|tomorrow] [reason] — Pause new bookings (optional auto-resume)',
   '/resume — Reopen bookings',
   '/off [today|tomorrow|YYYY-MM-DD] — Mark a date as off (or open 7-day picker)',
-  '/hours <today|tomorrow|YYYY-MM-DD> HH:MM-HH:MM[,...] — Set custom hours for a date',
+  '/hours [today|tomorrow|YYYY-MM-DD HH:MM-HH:MM[,...]] — Set custom hours (or open picker)',
   '/clear [today|tomorrow|YYYY-MM-DD] — Remove a date override (or list overrides)',
   '/troubleshoot [today|tomorrow|YYYY-MM-DD] [30|60] — Explain why slots are free or blocked',
   '/slots [30|60] [days] — List open times to copy and share',
   '/link [15|30|45|60] [vip] — Create a single-use invite link (or open picker)',
   '/links — List active invite links with Revoke buttons',
   '/digest [on|off|0..23|test] — Configure morning agenda digest (or preview)',
+  '/quiet [on|off|HH:MM-HH:MM] — Configure silent quiet hours at night',
+  '/stats [7|30|90] — Booking volume and approval stats',
+  '/health — Live system health & Google Calendar check',
+  '/pin — Pin or refresh live status bar at top of chat',
   '/help — Show this help',
   '',
   'Tip: Reply directly to any pending call request to decline it with a note.',
@@ -262,7 +312,12 @@ const HELP_TEXT = [
 // The parts of a Telegram Update read here; any of them may be missing or of another type.
 type Ids = { id?: unknown };
 type Update = {
-  callback_query?: { id?: unknown; from?: Ids; data?: unknown; message?: { message_id?: unknown; chat?: Ids; text?: unknown } };
+  callback_query?: {
+    id?: unknown;
+    from?: Ids;
+    data?: unknown;
+    message?: { message_id?: unknown; chat?: Ids; text?: unknown; reply_markup?: { inline_keyboard?: unknown } };
+  };
   message?: {
     message_id?: unknown;
     from?: Ids;
@@ -499,12 +554,57 @@ async function withClaim(t: Turn, publicId: string, decide: (row: BookingRow) =>
 
 const isUpcomingMessage = (text: string) =>
   text.startsWith('Upcoming calls') || text === 'No upcoming calls or waiting requests.';
+const isUpcomingDetailMessage = (text: string) =>
+  text.startsWith('Waiting request ·') || text.startsWith('Confirmed call ·') || text.startsWith('Call (');
 const isRequestCardMessage = (text: string) =>
   text.startsWith('New call request') || text.startsWith('VIP call booked');
 const isReminderMessage = (text: string) => text.startsWith('Reminder:');
-const isStatusMessage = (text: string) => text.startsWith('Booking status:');
+const isStatusMessage = (text: string) =>
+  text.startsWith('Booking status:') || text.startsWith('🟢 Booking status:') || text.startsWith('⏸ Booking status:');
+const isHealthMessage = (text: string) => text.startsWith('System health');
+const isHubEditableMessage = (text: string) =>
+  isStatusMessage(text) ||
+  text.startsWith('More controls') ||
+  isUpcomingMessage(text) ||
+  isUpcomingDetailMessage(text) ||
+  text.startsWith('Booking stats') ||
+  isHealthMessage(text) ||
+  text.startsWith('Quiet hours:') ||
+  text.startsWith('Timed pause') ||
+  text.startsWith('Pick custom hours') ||
+  text.startsWith('Troubleshoot') ||
+  text.startsWith('Open ') ||
+  text.startsWith('No open ') ||
+  text.startsWith('Booking notice is now') ||
+  text.startsWith('Daily cap is now') ||
+  text.startsWith('Morning digest:') ||
+  text.startsWith('Pick a day to mark off') ||
+  text.startsWith('Date overrides') ||
+  text.startsWith('No date overrides') ||
+  text.startsWith('Active invite links') ||
+  text.startsWith('No active invite links') ||
+  text.startsWith('Active busy blocks') ||
+  text.startsWith('No active busy blocks') ||
+  text.startsWith('Pending Google sync');
+
+function hasHubBack(replyMarkup: unknown): boolean {
+  if (!replyMarkup || typeof replyMarkup !== 'object') return false;
+  const rows = (replyMarkup as { inline_keyboard?: unknown }).inline_keyboard;
+  if (!Array.isArray(rows)) return false;
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    for (const btn of row) {
+      if (btn && typeof btn === 'object' && (btn as { callback_data?: unknown }).callback_data === 'hub:home') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const isFromUpcoming = (pressedText: string, pressed: number, row: Pick<BookingRow, 'tg_message_id'>) =>
   isUpcomingMessage(pressedText) ||
+  isUpcomingDetailMessage(pressedText) ||
   (!isRequestCardMessage(pressedText) && !isReminderMessage(pressedText) && row.tg_message_id !== null && pressed !== row.tg_message_id);
 const HOST_CANCEL_ENDED_TEXT = 'That call has already ended.';
 
@@ -594,14 +694,17 @@ async function approve(t: Turn, row: BookingRow, pressed: number, pressedText = 
   if (fromUpcoming) {
     if (done.tg_message_id != null) await t.tg.editStatus(t.env, done, 'confirmed');
     await redrawUpcoming(t, pressed, Date.now());
+    await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     return t.say('Approved');
   }
   if (isReminderMessage(pressedText) && done.tg_message_id != null && done.tg_message_id !== pressed) {
     await t.tg.editStatus(t.env, done, 'confirmed');
     await t.tg.editPlainClosed(t.env, pressed, `Approved. Invite with Meet link sent to ${done.guest_email}.`);
+    await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     return t.say('Approved');
   }
   await t.tg.editStatus(t.env, { ...done, tg_message_id: pressed }, 'confirmed');
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say();
 }
 
@@ -639,6 +742,7 @@ async function decline(
   if (source === 'upcoming') {
     if (done.tg_message_id != null) await t.tg.editStatus(t.env, done, 'declined');
     await redrawUpcoming(t, edited, Date.now());
+    await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     return t.say(doneText ?? 'Declined');
   }
   if (source === 'reminder') {
@@ -646,9 +750,11 @@ async function decline(
       await t.tg.editStatus(t.env, done, 'declined');
     }
     await t.tg.editPlainClosed(t.env, edited, `Declined. ${done.guest_name} has been emailed and the time is free again.`);
+    await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     return t.say(doneText ?? 'Declined');
   }
   await t.tg.editStatus(t.env, { ...done, tg_message_id: edited }, 'declined');
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(doneText);
 }
 
@@ -929,6 +1035,7 @@ async function executeHostCancel(
   } else if (done.tg_message_id == null || done.tg_message_id !== promptMsgId) {
     await t.tg.editStatus(t.env, { ...done, tg_message_id: promptMsgId }, 'cancelled', undefined, true);
   }
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   if (mailFailed) return t.say(HOST_CANCEL_MAIL_FAILED);
   if (note) return t.say(`Cancelled call with ${done.guest_name} and emailed your note. The time is free again.`);
   return t.say('Call cancelled');
@@ -975,55 +1082,418 @@ async function onHostCancelConfirmButton(t: Turn, publicId: string, pressed: num
   return executeHostCancel(t, claimed, null, pressed, false);
 }
 
-/** Control Hub buttons (`hub:*`; DD-46 O1, pagination `hub:up:<page>`). */
-async function onHubButton(t: Turn, action: string, pressed: number, pressedText: string) {
+/** Formats a compact human summary for an on-demand Google Calendar reconciliation run (DD-49). */
+function formatSyncSummary(rec: Awaited<ReturnType<typeof reconcileGoogleCalendar>>, verbose = false): string {
+  if (!rec.googleReady) return 'Google Calendar is not configured.';
+  if (rec.authError) return 'Google Calendar auth failed — refresh GOOGLE_REFRESH_TOKEN.';
+  if (rec.aborted) return 'Google Calendar sync hit repeated errors, try again.';
+  if (rec.reconciledBookings === 0 && rec.reconciledBusy === 0) {
+    return verbose
+      ? `Calendar synced (checked ${rec.checkedBookings} calls, ${rec.checkedBusy} busy blocks) — everything up to date.`
+      : 'Calendar synced · up to date';
+  }
+  const parts: string[] = [];
+  if (rec.reconciledBookings > 0) {
+    parts.push(`${rec.reconciledBookings} cancelled ${rec.reconciledBookings === 1 ? 'call' : 'calls'}`);
+  }
+  if (rec.reconciledBusy > 0) {
+    parts.push(`${rec.reconciledBusy} removed busy ${rec.reconciledBusy === 1 ? 'block' : 'blocks'}`);
+  }
+  return `Calendar synced · ${parts.join(', ')}`;
+}
+
+async function runManualSync(t: Turn, nowMs: number) {
+  const dev = isDev(t.env, t.request);
+  const tgReady = Boolean(t.env.TELEGRAM_CHAT_ID && (dev || t.env.TELEGRAM_BOT_TOKEN));
+  const rec = await reconcileGoogleCalendar(t.env, {
+    dev,
+    nowMs,
+    tgReady,
+    tg: t.tg,
+    logPrefix: 'telegram sync',
+  });
+  if (rec.reconciledBookings > 0 || rec.reconciledBusy > 0) {
+    await refreshPinnedStatusBar(t.env, t.tg, Date.now());
+  }
+  return rec;
+}
+
+async function buildMoreScreen(t: Turn, nowMs: number) {
+  const [settings, pauseUntilUtc, digestRes, quiet, pinnedId] = await Promise.all([
+    getHostSettings(t.env.DB, nowMs),
+    getPauseUntilUtc(t.env.DB, nowMs),
+    readDigestSettings(t.env.DB),
+    getQuietHoursSettings(t.env.DB),
+    getPinnedStatusMessageId(t.env.DB),
+  ]);
+  return hubMoreMenuMessage({
+    paused: settings.paused,
+    pauseUntilUtc,
+    digestEnabled: digestRes.settings.digestEnabled,
+    digestHour: digestRes.settings.digestHour,
+    quiet,
+    pinnedActive: pinnedId !== null,
+  });
+}
+
+async function buildHealthScreen(t: Turn, nowMs: number) {
+  const dev = isDev(t.env, t.request);
+  const googleReady = dev || Boolean(t.env.GOOGLE_CLIENT_ID && t.env.GOOGLE_CLIENT_SECRET && t.env.GOOGLE_REFRESH_TOKEN);
+  const calendarIds = (t.env.GOOGLE_CALENDAR_IDS ?? 'primary')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let googleOk: boolean | null = null;
+  let googleError: string | undefined;
+  if (googleReady) {
+    try {
+      await googleFor(t.env, t.request).getBusy(t.env, nowMs, nowMs + MINUTE_MS);
+      googleOk = true;
+    } catch (error) {
+      googleOk = false;
+      googleError = error instanceof GoogleAuthError ? 'auth error' : errorName(error);
+    }
+  }
+  const [telemetry, unresolvedBusyCount, upcomingCounts, activeLinks, quiet, pinnedId] = await Promise.all([
+    getHealthTelemetry(t.env.DB),
+    tryCountUnresolvedBusyBlocks(t.env.DB),
+    upcomingBookingCounts(t.env.DB, nowMs),
+    activeInviteLinkCount(t.env.DB, nowMs),
+    getQuietHoursSettings(t.env.DB),
+    getPinnedStatusMessageId(t.env.DB),
+  ]);
+  return healthMessage({
+    googleReady,
+    googleOk,
+    googleError,
+    calendarIds: calendarIds.length > 0 ? calendarIds : ['primary'],
+    resendReady: dev || Boolean(t.env.RESEND_API_KEY),
+    telegramReady: Boolean(t.env.TELEGRAM_CHAT_ID && (dev || t.env.TELEGRAM_BOT_TOKEN)),
+    manageSecretReady: Boolean(t.env.MANAGE_TOKEN_SECRET?.trim()),
+    telemetry,
+    unresolvedBusyCount,
+    upcomingCounts,
+    activeLinks,
+    quiet,
+    pinnedActive: pinnedId !== null,
+    nowMs,
+  });
+}
+
+async function renderHubScreen(
+  t: Turn,
+  pressed: number,
+  editInPlace: boolean,
+  msg: { text: string; reply_markup: { inline_keyboard: unknown[][] } },
+) {
+  if (editInPlace) {
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  } else {
+    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, pressed);
+  }
+}
+
+/** Control Hub buttons (`hub:*`; DD-46 O1, DD-49 tabbed edit-in-place navigation). */
+async function onHubButton(t: Turn, action: string, pressed: number, pressedText: string, withHub = false) {
   const nowMs = Date.now();
+  const inPlace = withHub || isHubEditableMessage(pressedText);
+
   const upMatch = HUB_UP_CB_RE.exec(action);
   if (upMatch) {
     const page = upMatch[1] !== undefined ? Number(upMatch[1]) : 0;
     const upcoming = await listUpcomingBookingsPage(t.env.DB, nowMs, page, UPCOMING_PAGE_SIZE);
-    if (upMatch[1] !== undefined || isUpcomingMessage(pressedText)) {
+    if (upMatch[1] !== undefined || inPlace) {
       await t.tg.editUpcomingCalls(t.env, pressed, upcoming, nowMs);
     } else {
       await t.tg.sendUpcomingCalls(t.env, upcoming, nowMs, pressed);
     }
     return t.say();
   }
+
+  const statsMatch = HUB_STATS_CB_RE.exec(action);
+  if (statsMatch) {
+    const days = Number(statsMatch[1]);
+    const stats = await bookingStatsSince(t.env.DB, nowMs - days * DAY_MS, days);
+    await renderHubScreen(t, pressed, inPlace, statsMessage(stats));
+    return t.say();
+  }
+
   switch (action) {
+    case 'home': {
+      const status = await buildStatusPayload(t);
+      await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+      return t.say();
+    }
+    case 'open': {
+      const status = await buildStatusPayload(t);
+      await t.tg.sendStatusHub(t.env, status.text, status.paused);
+      return t.say();
+    }
+    case 'more': {
+      const msg = await buildMoreScreen(t, nowMs);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'sync': {
+      const rec = await runManualSync(t, nowMs);
+      if (isUpcomingMessage(pressedText)) {
+        await redrawUpcoming(t, pressed, Date.now());
+      } else if (isHealthMessage(pressedText)) {
+        const health = await buildHealthScreen(t, Date.now());
+        await t.tg.editMarkup(t.env, pressed, health.text, health.reply_markup);
+      } else if (isStatusMessage(pressedText)) {
+        const status = await buildStatusPayload(t);
+        await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+      }
+      return t.say(formatSyncSummary(rec, false));
+    }
     case 'notice': {
-      await t.tg.sendNoticeMenu(t.env, await getNoticeHours(t.env.DB), pressed);
+      const current = await getNoticeHours(t.env.DB);
+      if (inPlace) {
+        const msg = noticeMenuMessage(current, true);
+        await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+      } else {
+        await t.tg.sendNoticeMenu(t.env, current, pressed);
+      }
       return t.say();
     }
     case 'cap': {
-      const settings = await getHostSettings(t.env.DB);
-      await t.tg.sendCapMenu(t.env, settings.dailyCap, pressed);
+      const settings = await getHostSettings(t.env.DB, nowMs);
+      if (inPlace) {
+        const msg = capMenuMessage(settings.dailyCap, true);
+        await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+      } else {
+        await t.tg.sendCapMenu(t.env, settings.dailyCap, pressed);
+      }
       return t.say();
     }
     case 'pause': {
-      const settings = await getHostSettings(t.env.DB);
+      const settings = await getHostSettings(t.env.DB, nowMs);
       const alreadyPaused = settings.paused;
-      if (!alreadyPaused) await setBookingsPaused(t.env.DB, true, '', nowMs);
+      if (!alreadyPaused) await setBookingsPaused(t.env.DB, true, '', nowMs, null);
       if (isStatusMessage(pressedText)) {
         const status = await buildStatusPayload(t);
         await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
       } else if (!alreadyPaused) {
         await t.tg.sendPausedNotice(t.env, '', pressed);
       }
+      if (!alreadyPaused) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
       return t.say(alreadyPaused ? 'Already paused' : 'Bookings paused');
     }
+    case 'pausemenu': {
+      const [settings, pauseUntilUtc] = await Promise.all([
+        getHostSettings(t.env.DB, nowMs),
+        getPauseUntilUtc(t.env.DB, nowMs),
+      ]);
+      const msg = timedPauseMenuMessage(settings.paused, pauseUntilUtc, settings.pauseMessage, true);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'digest': {
+      const read = await readDigestSettings(t.env.DB);
+      if (!read.ok) return t.say(DIGEST_READ_ERROR);
+      const msg = digestMenuMessage(read.settings.digestEnabled, read.settings.digestHour, inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'quiet': {
+      const quiet = await getQuietHoursSettings(t.env.DB);
+      const msg = quietHoursMenuMessage(quiet, inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'off': {
+      const msg = offPickerMessage(hostDate(nowMs), inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'hours': {
+      const msg = hoursDatePickerMessage(hostDate(nowMs), inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'clear': {
+      const today = hostDate(nowMs);
+      const overrides = await getDateOverrides(t.env.DB, today, hostDate(nowMs + HORIZON_MS));
+      const msg = clearOverridesMessage(overrides, inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'links': {
+      const links = await listActiveInviteLinks(t.env.DB, nowMs, ACTIVE_LINKS_LIMIT);
+      const msg = activeLinksMessage(links, t.env.SITE_URL, inPlace);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'busylist': {
+      const listRes = await tryListManageableBusyBlocks(t.env.DB, nowMs, ACTIVE_BUSY_LIMIT);
+      if (!listRes.ok) return t.say(BUSY_LOAD_ERROR);
+      const msg = busyListMessage(listRes.blocks, listRes.unresolved, 0, 0);
+      const kb = inPlace
+        ? { inline_keyboard: [...msg.reply_markup.inline_keyboard, [{ text: '← Hub', callback_data: 'hub:home' }]] }
+        : msg.reply_markup;
+      await renderHubScreen(t, pressed, inPlace, { text: msg.text, reply_markup: kb });
+      return t.say();
+    }
+    case 'health': {
+      const msg = await buildHealthScreen(t, nowMs);
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'ts': {
+      const msg = troubleshootDatePickerMessage(hostDate(nowMs));
+      await renderHubScreen(t, pressed, inPlace, msg);
+      return t.say();
+    }
+    case 'pin': {
+      const outcome = await createOrRefreshPinnedStatusBar(t.env, t.tg, nowMs, { forceCreate: true });
+      if (outcome === 'failed') return t.say('Couldn’t pin status bar, try again.');
+      if (pressedText.startsWith('More controls')) {
+        const more = await buildMoreScreen(t, Date.now());
+        await t.tg.editMarkup(t.env, pressed, more.text, more.reply_markup);
+      }
+      return t.say(outcome === 'created' ? 'Pinned live status bar' : 'Pinned status bar refreshed');
+    }
+    case 'pinref': {
+      const outcome = await createOrRefreshPinnedStatusBar(t.env, t.tg, nowMs, { forceCreate: false });
+      return t.say(outcome === 'failed' ? 'Couldn’t refresh status bar' : 'Status bar refreshed');
+    }
     case 'link': {
+      // Always send a fresh picker message so each link creation has its own link_picker_uses key.
       await t.tg.sendLinkMenu(t.env, pressed);
       return t.say();
     }
     case 'slots': {
       const res = await buildSlotsReport(t, undefined);
       if (!res.ok) return t.say(res.text);
-      await t.tg.sendText(t.env, res.text, pressed);
+      if (inPlace) {
+        const kb = slotsKeyboard(30, 7, true);
+        await t.tg.editMarkup(t.env, pressed, res.text, kb);
+      } else {
+        await t.tg.sendText(t.env, res.text, pressed);
+      }
       return t.say();
     }
     default:
       return t.say();
   }
+}
+
+/** Shows full booking details in place when tapping `Info #N` (`uv:<pub>:<page>`) in `/upcoming` (DD-49). */
+async function onUpcomingViewButton(t: Turn, publicId: string, page: number, pressed: number) {
+  const row = await bookingByPublicId(t.env.DB, publicId);
+  if (!row) return t.say('Booking not found');
+  const nowMs = Date.now();
+  const history = await guestPastBookingSummary(t.env.DB, row.guest_email, row.public_id, nowMs);
+  const msg = upcomingDetailMessage(row, page, nowMs, history);
+  await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  return t.say();
+}
+
+/** Quiet Hours toggle & window preset callbacks (`qh:<0|1>`, `qhw:<start>:<end>`; DD-49). */
+async function onQuietButton(t: Turn, data: string, pressed: number, withHubBack: boolean) {
+  const nowMs = Date.now();
+  const current = await getQuietHoursSettings(t.env.DB);
+  const toggleMatch = QUIET_TOGGLE_CB_RE.exec(data);
+  if (toggleMatch) {
+    const target = toggleMatch[1] === '1';
+    const already = current.enabled === target;
+    if (!already) await setQuietHoursEnabled(t.env.DB, target, nowMs);
+    const next = { ...current, enabled: target };
+    const msg = quietHoursMenuMessage(next, withHubBack);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+    return t.say(already ? (target ? 'Already On' : 'Already Off') : target ? 'Quiet hours: On' : 'Quiet hours: Off');
+  }
+  const winMatch = QUIET_WIN_CB_RE.exec(data);
+  if (winMatch) {
+    const startMin = Number(winMatch[1]);
+    const endMin = Number(winMatch[2]);
+    if (startMin < 0 || startMin >= 24 * 60 || endMin < 0 || endMin >= 24 * 60 || startMin === endMin) {
+      return t.say();
+    }
+    await setQuietHoursWindow(t.env.DB, startMin, endMin, nowMs);
+    const next = { enabled: true, startMin, endMin };
+    const msg = quietHoursMenuMessage(next, withHubBack);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+    return t.say(`Quiet: ${formatBusyMinutes(startMin)}–${formatBusyMinutes(endMin)}`);
+  }
+  return t.say();
+}
+
+/** Timed Pause presets (`pt:<1d|3d|7d|0>`; DD-49). */
+async function onTimedPauseButton(t: Turn, code: '1d' | '3d' | '7d' | '0', pressed: number) {
+  const nowMs = Date.now();
+  const today = hostDate(nowMs);
+  let untilUtc: number | null = null;
+  let toast = 'Paused until resumed';
+  if (code === '1d') {
+    untilUtc = hostTimeToMs(addCalendarDays(today, 1), OPEN_START_MIN);
+    toast = 'Paused until tomorrow 09:00';
+  } else if (code === '3d') {
+    untilUtc = nowMs + 3 * DAY_MS;
+    toast = 'Paused for 3 days';
+  } else if (code === '7d') {
+    untilUtc = nowMs + 7 * DAY_MS;
+    toast = 'Paused for 1 week';
+  }
+  const existing = await getHostSettings(t.env.DB, nowMs);
+  await setBookingsPaused(t.env.DB, true, existing.pauseMessage, nowMs, untilUtc);
+  const status = await buildStatusPayload(t);
+  await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
+  return t.say(toast);
+}
+
+/** Interactive `/hours` date & preset picker callbacks (`hr:d:<date>`, `hr:p:<date>:<code>`; DD-49). */
+async function onHoursPickButton(t: Turn, data: string, pressed: number) {
+  const nowMs = Date.now();
+  const today = hostDate(nowMs);
+  const horizonEnd = hostDate(nowMs + HORIZON_MS);
+  const dateMatch = HOURS_DATE_CB_RE.exec(data);
+  if (dateMatch) {
+    const date = dateMatch[1];
+    if (!isRealDate(date) || date < today || date > horizonEnd) {
+      return t.say(`Date must be between ${today} and ${horizonEnd}.`);
+    }
+    const msg = hoursPresetPickerMessage(date);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+    return t.say();
+  }
+  const presetMatch = HOURS_PRESET_CB_RE.exec(data);
+  if (presetMatch) {
+    const [, date, code] = presetMatch;
+    const preset = HOURS_PRESETS.find((p) => p.code === code);
+    if (!preset || !isRealDate(date)) return t.say();
+    if (date < today || date > horizonEnd) {
+      return t.say(`Date must be between ${today} and ${horizonEnd}.`);
+    }
+    await setDateHours(t.env.DB, date, preset.windows, nowMs);
+    await t.tg.editMarkup(
+      t.env,
+      pressed,
+      `Set custom hours for ${formatHostDayLabel(date)} (${date}): ${formatWindowsList(preset.windows)} ${HOST_TIME_ZONE_LABEL}.`,
+      { inline_keyboard: [[{ text: '← Hub', callback_data: 'hub:home' }]] },
+    );
+    return t.say('Custom hours saved');
+  }
+  return t.say();
+}
+
+/** Interactive `/slots` duration & horizon switcher (`sl:<30|60>:<3|7|14>`; DD-49). */
+async function onSlotsSwitchButton(t: Turn, type: 30 | 60, days: number, pressed: number, withHubBack: boolean) {
+  const res = await buildSlotsReport(t, `${type} ${days}`);
+  if (!res.ok) return t.say(res.text);
+  await t.tg.editMarkup(t.env, pressed, res.text, slotsKeyboard(type, days, withHubBack));
+  return t.say(`${type}m · ${days}d`);
+}
+
+/** Interactive `/troubleshoot` date & duration callback (`ts:<date>:<30|60>`; DD-49). */
+async function onTroubleshootPickButton(t: Turn, date: string, type: 30 | 60, pressed: number) {
+  if (!isRealDate(date)) return t.say();
+  const report = await buildTroubleshootReport(t, date, type);
+  if (!report.ok) return t.say(report.text);
+  await t.tg.editMarkup(t.env, pressed, report.text, troubleshootResultKeyboard(date, type));
+  return t.say();
 }
 
 /** 1-tap `/link` type picker button (`lk:<15|30|45|60>:<0|1>`; DD-46 O5), strictly idempotent per picker message. */
@@ -1042,8 +1512,8 @@ async function onLinkPickButton(t: Turn, type: InviteCallMinutes, vip: boolean, 
   return t.say(created ? 'Link created' : 'Already created');
 }
 
-/** 1-tap `/off` 7-day picker button (`off:<YYYY-MM-DD>`; DD-46 O5). */
-async function onOffPickButton(t: Turn, date: string, pressed: number) {
+/** 1-tap `/off` 7-day picker button (`off:<YYYY-MM-DD>`; DD-46 O5, DD-49). */
+async function onOffPickButton(t: Turn, date: string, pressed: number, withHubBack = false) {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
@@ -1052,23 +1522,29 @@ async function onOffPickButton(t: Turn, date: string, pressed: number) {
     return t.say(`Date must be between ${today} and ${horizonEnd}.`);
   }
   await setDateOff(t.env.DB, date, nowMs);
-  await t.tg.editPlainClosed(
-    t.env,
-    pressed,
-    `Marked ${formatHostDayLabel(date)} (${date}) as off. Existing bookings are unchanged.`,
-  );
+  const text = `Marked ${formatHostDayLabel(date)} (${date}) as off. Existing bookings are unchanged.`;
+  if (withHubBack) {
+    await t.tg.editMarkup(t.env, pressed, text, { inline_keyboard: [[{ text: '← Hub', callback_data: 'hub:home' }]] });
+  } else {
+    await t.tg.editPlainClosed(t.env, pressed, text);
+  }
   return t.say('Day marked off');
 }
 
-/** 1-tap `/clear` override removal button (`clr:<YYYY-MM-DD>`; DD-46 O5). */
-async function onClearPickButton(t: Turn, date: string, pressed: number) {
+/** 1-tap `/clear` override removal button (`clr:<YYYY-MM-DD>`; DD-46 O5, DD-49). */
+async function onClearPickButton(t: Turn, date: string, pressed: number, withHubBack = false) {
   if (!isRealDate(date)) return t.say();
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
   const deleted = await clearDateOverride(t.env.DB, date);
   const remaining = await getDateOverrides(t.env.DB, today, horizonEnd);
-  await t.tg.editClearMenu(t.env, pressed, remaining);
+  if (withHubBack) {
+    const msg = clearOverridesMessage(remaining, true);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  } else {
+    await t.tg.editClearMenu(t.env, pressed, remaining);
+  }
   return t.say(deleted ? 'Override cleared' : 'Already cleared');
 }
 
@@ -1076,10 +1552,12 @@ async function onClearPickButton(t: Turn, date: string, pressed: number) {
 async function buildMorningAgendaData(db: D1Database, nowMs: number): Promise<MorningAgendaData> {
   const today = hostDate(nowMs);
   const bounds = hostDayBounds(today);
-  const [confirmedToday, upcomingPending, activeBusyRes] = await Promise.all([
+  const [confirmedToday, upcomingPending, activeBusyRes, hostSettings, pauseUntilUtc] = await Promise.all([
     confirmedBookingsBetween(db, bounds.start, bounds.end, nowMs, 50),
     listUpcomingBookings(db, nowMs, 50),
     tryListAllActiveBusyBlocks(db, bounds.start),
+    getHostSettings(db, nowMs),
+    getPauseUntilUtc(db, nowMs),
   ]);
   const busyToday = activeBusyRes.ok
     ? activeBusyRes.blocks
@@ -1099,11 +1577,13 @@ async function buildMorningAgendaData(db: D1Database, nowMs: number): Promise<Mo
     pendingAll: upcomingPending.pending,
     pendingTotal: upcomingPending.pendingTotal,
     busyToday,
+    paused: hostSettings.paused,
+    pauseUntilUtc,
   };
 }
 
-/** `/digest` inline buttons (`dg:1`, `dg:0`, `dgh:<h>`, `dg:test`; DD-47). Rejects on settings read error instead of faking "Already ...". */
-async function onDigestButton(t: Turn, data: string, pressed: number) {
+/** `/digest` inline buttons (`dg:1`, `dg:0`, `dgh:<h>`, `dg:test`; DD-47, DD-49). Rejects on settings read error instead of faking "Already ...". */
+async function onDigestButton(t: Turn, data: string, pressed: number, withHubBack = false) {
   const nowMs = Date.now();
   if (data === 'dg:test') {
     const agenda = await buildMorningAgendaData(t.env.DB, nowMs);
@@ -1126,7 +1606,13 @@ async function onDigestButton(t: Turn, data: string, pressed: number) {
     const target = data === 'dg:1';
     const alreadySame = current.digestEnabled === target;
     if (!alreadySame) await setDigestEnabled(t.env.DB, target, nowMs);
-    await t.tg.editDigestMenu(t.env, pressed, target, current.digestHour);
+    if (withHubBack) {
+      const msg = digestMenuMessage(target, current.digestHour, true);
+      await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+    } else {
+      await t.tg.editDigestMenu(t.env, pressed, target, current.digestHour);
+    }
+    if (!alreadySame) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     return t.say(alreadySame ? (target ? 'Already On' : 'Already Off') : target ? 'Digest: On' : 'Digest: Off');
   }
   const hourMatch = DIGEST_HOUR_CB_RE.exec(data);
@@ -1135,33 +1621,61 @@ async function onDigestButton(t: Turn, data: string, pressed: number) {
     if (!Number.isInteger(hour) || hour < 0 || hour > 23) return t.say();
     const alreadySame = current.digestHour === hour;
     if (!alreadySame) await setDigestHour(t.env.DB, hour, nowMs);
-    await t.tg.editDigestMenu(t.env, pressed, current.digestEnabled, hour);
+    if (withHubBack) {
+      const msg = digestMenuMessage(current.digestEnabled, hour, true);
+      await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+    } else {
+      await t.tg.editDigestMenu(t.env, pressed, current.digestEnabled, hour);
+    }
+    if (!alreadySame) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
     const hh = formatDigestHour(hour);
     return t.say(alreadySame ? `Already ${hh}` : `Digest: ${hh}`);
   }
   return t.say();
 }
 
-/** A button press (columns A and D; DD-31 `n:<hours>`; Phase 2 `c:<1..6>`, `p:0`; Phase 5 `rev:<code>`; DD-45 `b:*`; DD-46 `hub:*`, `lk:*`, `off:*`, `clr:*`, `dc:`, `db:`, `dcu:`, `dbu:`, `hc:`, `hcc:`, `hcb:`; DD-47 `dg:*`, `dgh:*`, `dcr:`, `dbr:`). Unknown data answers without text. */
-async function onButton(t: Turn, data: unknown, pressed: number, callbackId: string, pressedText = '') {
+/** A button press (columns A and D; DD-31 `n:<hours>`; Phase 2 `c:<1..6>`, `p:0`; Phase 5 `rev:<code>`; DD-45 `b:*`; DD-46 `hub:*`, `lk:*`, `off:*`, `clr:*`, `dc:`, `db:`, `dcu:`, `dbu:`, `hc:`, `hcc:`, `hcb:`; DD-47 `dg:*`, `dgh:*`, `dcr:`, `dbr:`; DD-49 `uv:`, `qh:`, `qhw:`, `pt:`, `hr:`, `sl:`, `ts:`). Unknown data answers without text. */
+async function onButton(
+  t: Turn,
+  data: unknown,
+  pressed: number,
+  callbackId: string,
+  pressedText = '',
+  pressedMarkup?: unknown,
+) {
+  const withHub = hasHubBack(pressedMarkup);
   if (typeof data === 'string' && data.startsWith('b:')) return onBusyButton(t, data, pressed, callbackId);
-  if (typeof data === 'string' && data.startsWith('hub:')) return onHubButton(t, data.slice(4), pressed, pressedText);
-  if (typeof data === 'string' && (data.startsWith('dg:') || data.startsWith('dgh:'))) {
-    return onDigestButton(t, data, pressed);
+  if (typeof data === 'string' && data.startsWith('hub:')) {
+    return onHubButton(t, data.slice(4), pressed, pressedText, withHub);
   }
+  if (typeof data === 'string' && (data.startsWith('dg:') || data.startsWith('dgh:'))) {
+    return onDigestButton(t, data, pressed, withHub);
+  }
+  if (typeof data === 'string' && (data.startsWith('qh:') || data.startsWith('qhw:'))) {
+    return onQuietButton(t, data, pressed, withHub);
+  }
+  const uvMatch = typeof data === 'string' ? UPCOMING_VIEW_CB_RE.exec(data) : null;
+  if (uvMatch) return onUpcomingViewButton(t, uvMatch[1], Number(uvMatch[2]), pressed);
+  const ptMatch = typeof data === 'string' ? PAUSE_TIMED_CB_RE.exec(data) : null;
+  if (ptMatch) return onTimedPauseButton(t, ptMatch[1] as '1d' | '3d' | '7d' | '0', pressed);
+  if (typeof data === 'string' && data.startsWith('hr:')) return onHoursPickButton(t, data, pressed);
+  const slMatch = typeof data === 'string' ? SLOTS_SWITCH_CB_RE.exec(data) : null;
+  if (slMatch) return onSlotsSwitchButton(t, Number(slMatch[1]) as 30 | 60, Number(slMatch[2]), pressed, withHub);
+  const tsMatch = typeof data === 'string' ? TS_PICK_CB_RE.exec(data) : null;
+  if (tsMatch) return onTroubleshootPickButton(t, tsMatch[1], Number(tsMatch[2]) as 30 | 60, pressed);
   const linkPick = typeof data === 'string' ? LINK_PICK_CB_RE.exec(data) : null;
   if (linkPick) return onLinkPickButton(t, Number(linkPick[1]) as InviteCallMinutes, linkPick[2] === '1', pressed);
   const offPick = typeof data === 'string' ? OFF_PICK_CB_RE.exec(data) : null;
-  if (offPick) return onOffPickButton(t, offPick[1], pressed);
+  if (offPick) return onOffPickButton(t, offPick[1], pressed, withHub);
   const clrPick = typeof data === 'string' ? CLR_PICK_CB_RE.exec(data) : null;
-  if (clrPick) return onClearPickButton(t, clrPick[1], pressed);
+  if (clrPick) return onClearPickButton(t, clrPick[1], pressed, withHub);
   const notice = NOTICE_HOURS_CHOICES.find((h) => data === `n:${h}`);
-  if (notice !== undefined) return onNoticeButton(t, notice, pressed);
+  if (notice !== undefined) return onNoticeButton(t, notice, pressed, withHub);
   const cap = DAILY_CAP_CHOICES.find((c) => data === `c:${c}`);
-  if (cap !== undefined) return onCapButton(t, cap, pressed);
+  if (cap !== undefined) return onCapButton(t, cap, pressed, withHub);
   if (data === 'p:0') return onResumeButton(t, pressed, pressedText);
   const revokeMatch = typeof data === 'string' ? REVOKE_CB_RE.exec(data) : null;
-  if (revokeMatch) return onRevokeLinkButton(t, revokeMatch[1], pressed);
+  if (revokeMatch) return onRevokeLinkButton(t, revokeMatch[1], pressed, withHub);
   const match = typeof data === 'string' ? BOOKING_ACTION_CB_RE.exec(data) : null;
   if (!match) return t.say();
   const [, action, publicId, revRaw] = match;
@@ -2700,19 +3214,31 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
 
 /** A press on the /notice menu `pressed`: a new value is stored; the current one writes nothing. Either way the menu is
  * redrawn with the check mark on `hours`, which also corrects an old menu that still marks another value. */
-async function onNoticeButton(t: Turn, hours: NoticeHours, pressed: number) {
+async function onNoticeButton(t: Turn, hours: NoticeHours, pressed: number, withHubBack = false) {
   const already = hours === (await getNoticeHours(t.env.DB));
   if (!already) await setNoticeHours(t.env.DB, hours, Date.now());
-  await t.tg.editNoticeMenu(t.env, pressed, hours);
+  if (withHubBack) {
+    const msg = noticeMenuMessage(hours, true);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  } else {
+    await t.tg.editNoticeMenu(t.env, pressed, hours);
+  }
+  if (!already) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(already ? `Already ${noticeText(hours)}` : `Notice: ${noticeText(hours)}`);
 }
 
 /** A press on the /cap menu `pressed`: same redraw-and-idempotency semantics as /notice. */
-async function onCapButton(t: Turn, cap: DailyCap, pressed: number) {
+async function onCapButton(t: Turn, cap: DailyCap, pressed: number, withHubBack = false) {
   const current = (await getHostSettings(t.env.DB)).dailyCap;
   const already = cap === current;
   if (!already) await setDailyCap(t.env.DB, cap, Date.now());
-  await t.tg.editCapMenu(t.env, pressed, cap);
+  if (withHubBack) {
+    const msg = capMenuMessage(cap, true);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  } else {
+    await t.tg.editCapMenu(t.env, pressed, cap);
+  }
+  if (!already) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(already ? `Already ${capText(cap)}` : `Daily cap: ${capText(cap)}`);
 }
 
@@ -2720,18 +3246,19 @@ async function onCapButton(t: Turn, cap: DailyCap, pressed: number) {
 async function onResumeButton(t: Turn, pressed: number, pressedText = '') {
   const settings = await getHostSettings(t.env.DB);
   const alreadyOpen = !settings.paused;
-  if (!alreadyOpen) await setBookingsPaused(t.env.DB, false, '', Date.now());
-  if (isStatusMessage(pressedText)) {
+  if (!alreadyOpen) await setBookingsPaused(t.env.DB, false, '', Date.now(), null);
+  if (isStatusMessage(pressedText) || pressedText.startsWith('Timed pause')) {
     const status = await buildStatusPayload(t);
     await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
   } else {
     await t.tg.editPauseResumed(t.env, pressed);
   }
+  if (!alreadyOpen) await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(alreadyOpen ? 'Already open' : 'Bookings resumed');
 }
 
-/** A press on an inline `Revoke` button (`rev:<code>`) from `/links` (Phase 5). */
-async function onRevokeLinkButton(t: Turn, code: string, pressed: number) {
+/** A press on an inline `Revoke` button (`rev:<code>`) from `/links` (Phase 5, DD-49). */
+async function onRevokeLinkButton(t: Turn, code: string, pressed: number, withHubBack = false) {
   const nowMs = Date.now();
   const revoked = await revokeInviteLinkByCode(t.env.DB, code, nowMs);
   let toast: string | undefined;
@@ -2743,7 +3270,12 @@ async function onRevokeLinkButton(t: Turn, code: string, pressed: number) {
     toast = 'Already revoked';
   }
   const remaining = await listActiveInviteLinks(t.env.DB, nowMs, ACTIVE_LINKS_LIMIT);
-  await t.tg.editActiveLinks(t.env, pressed, remaining, t.env.SITE_URL);
+  if (withHubBack) {
+    const msg = activeLinksMessage(remaining, t.env.SITE_URL, true);
+    await t.tg.editMarkup(t.env, pressed, msg.text, msg.reply_markup);
+  } else {
+    await t.tg.editActiveLinks(t.env, pressed, remaining, t.env.SITE_URL);
+  }
   return t.say(toast);
 }
 
@@ -2814,19 +3346,24 @@ async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: bool
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
-  const [settings, digestRes, overrides, counts, busyRes, busyTotal] = await Promise.all([
-    getHostSettings(t.env.DB),
+  const [settings, pauseUntilUtc, digestRes, quiet, overrides, counts, busyRes, busyTotal] = await Promise.all([
+    getHostSettings(t.env.DB, nowMs),
+    getPauseUntilUtc(t.env.DB, nowMs),
     readDigestSettings(t.env.DB),
+    getQuietHoursSettings(t.env.DB),
     getDateOverrides(t.env.DB, today, horizonEnd),
     upcomingBookingCounts(t.env.DB, nowMs),
     tryListActiveBusyBlocks(t.env.DB, nowMs, 10),
     tryCountActiveBusyBlocks(t.env.DB, nowMs),
   ]);
+  const untilSuffix = pauseUntilUtc
+    ? ` (until ${formatHostDayLabel(formatInZone(pauseUntilUtc, HOST_TIME_ZONE).slice(0, 10))} ${formatInZone(pauseUntilUtc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL})`
+    : '';
   const statusLine = settings.paused
     ? settings.pauseMessage
-      ? `Booking status: Paused — ${settings.pauseMessage}`
-      : 'Booking status: Paused'
-    : 'Booking status: Open';
+      ? `⏸ Booking status: Paused${untilSuffix} — ${settings.pauseMessage}`
+      : `⏸ Booking status: Paused${untilSuffix}`
+    : '🟢 Booking status: Open';
   const digestLine = !digestRes.ok
     ? 'Digest: unavailable'
     : digestRes.settings.digestEnabled
@@ -2838,6 +3375,7 @@ async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: bool
     `Daily cap: ${capText(settings.dailyCap)}`,
     `Upcoming: ${counts.pending} pending · ${counts.confirmed} confirmed`,
     digestLine,
+    ...(quiet.enabled ? [`Quiet hours: On (${formatBusyMinutes(quiet.startMin)}–${formatBusyMinutes(quiet.endMin)})`] : []),
   ];
   const entries = Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b));
   let truncated = false;
@@ -2949,17 +3487,58 @@ async function handleDigestCommand(t: Turn, arg: string | undefined, own: number
   );
 }
 
+/** Parses an optional leading timed-pause token (`24h`, `3d`, `7d`, `tomorrow`) from `/pause` args (DD-49). */
+function parsePauseArgs(
+  arg: string | undefined,
+  nowMs: number,
+): { reason: string; pauseUntilUtc: number | null } {
+  const cleaned = arg ? clean(arg).replace(/\s+/g, ' ').trim() : '';
+  if (!cleaned) return { reason: '', pauseUntilUtc: null };
+  const spaceIdx = cleaned.indexOf(' ');
+  const first = spaceIdx === -1 ? cleaned : cleaned.slice(0, spaceIdx);
+  const rest = spaceIdx === -1 ? '' : cleaned.slice(spaceIdx + 1).trim();
+  const m = TIMED_PAUSE_TOKEN_RE.exec(first);
+  if (!m) return { reason: cleaned, pauseUntilUtc: null };
+  if (first.toLowerCase() === 'tomorrow') {
+    return {
+      reason: rest,
+      pauseUntilUtc: hostTimeToMs(addCalendarDays(hostDate(nowMs), 1), OPEN_START_MIN),
+    };
+  }
+  const n = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === 'h' && n >= 1 && n <= 72) {
+    return { reason: rest, pauseUntilUtc: nowMs + n * 60 * MINUTE_MS };
+  }
+  if (unit === 'd' && n >= 1 && n <= 30) {
+    return { reason: rest, pauseUntilUtc: nowMs + n * DAY_MS };
+  }
+  return { reason: cleaned, pauseUntilUtc: null };
+}
+
 async function handlePauseCommand(t: Turn, arg: string | undefined, own: number) {
-  const reason = arg ? clean(arg).replace(/\s+/g, ' ').trim() : '';
+  const nowMs = Date.now();
+  const { reason, pauseUntilUtc } = parsePauseArgs(arg, nowMs);
   if (reason.length > PAUSE_MESSAGE_MAX) return t.say(PAUSE_TOO_LONG);
-  await setBookingsPaused(t.env.DB, true, reason, Date.now());
+  await setBookingsPaused(t.env.DB, true, reason, nowMs, pauseUntilUtc);
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
+  if (pauseUntilUtc) {
+    const untilLabel = `${formatHostDayLabel(hostDate(pauseUntilUtc))} ${formatInZone(pauseUntilUtc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL}`;
+    const text = [
+      `Bookings are now paused until ${untilLabel} (auto-resumes).`,
+      ...(reason ? [`Message: ${reason}`] : []),
+    ].join('\n');
+    await t.tg.sendMarkup(t.env, text, { inline_keyboard: [[{ text: 'Resume bookings', callback_data: 'p:0' }]] }, own);
+    return;
+  }
   return t.tg.sendPausedNotice(t.env, reason, own);
 }
 
 async function handleResumeCommand(t: Turn) {
   const settings = await getHostSettings(t.env.DB);
   if (!settings.paused) return t.say('Bookings are already open.');
-  await setBookingsPaused(t.env.DB, false, '', Date.now());
+  await setBookingsPaused(t.env.DB, false, '', Date.now(), null);
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say('Bookings are open again.');
 }
 
@@ -2972,6 +3551,7 @@ async function handleCapCommand(t: Turn, arg: string | undefined, own: number) {
   if (!m) return t.say(CAP_HINT);
   const cap = Number(m[1]) as DailyCap;
   await setDailyCap(t.env.DB, cap, Date.now());
+  await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(`Daily cap is now ${capText(cap)}. It applies to new bookings.`);
 }
 
@@ -2989,9 +3569,14 @@ async function handleOffCommand(t: Turn, arg: string | undefined, own: number) {
   return t.say(`Marked ${formatHostDayLabel(date)} (${date}) as off. Existing bookings are unchanged.`);
 }
 
-async function handleHoursCommand(t: Turn, arg: string | undefined) {
+async function handleHoursCommand(t: Turn, arg: string | undefined, own: number) {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
+  if (arg === undefined) {
+    const msg = hoursDatePickerMessage(today, false);
+    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+    return;
+  }
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
   const parsed = parseHoursArg(arg, today, horizonEnd);
   if (!parsed.ok) return t.say(parsed.message);
@@ -3016,34 +3601,13 @@ async function handleClearCommand(t: Turn, arg: string | undefined, own: number)
   return t.say(`Cleared override for ${formatHostDayLabel(date)} (${date}). Default hours apply again.`);
 }
 
-async function handleTroubleshootCommand(t: Turn, arg: string | undefined) {
+async function buildTroubleshootReport(
+  t: Turn,
+  date: string,
+  type: CallMinutes,
+): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
   const nowMs = Date.now();
-  const today = hostDate(nowMs);
-  const settings = await getHostSettings(t.env.DB);
-  const defaultDate = hostDate(nowMs + settings.noticeHours * 60 * MINUTE_MS);
-  const usage = `Use /troubleshoot [today|tomorrow|YYYY-MM-DD] [30|60], for example /troubleshoot ${defaultDate} 60.`;
-
-  let date = defaultDate;
-  let type: CallMinutes = CALL_TYPES[0].minutes;
-  if (arg) {
-    const tokens = arg.split(/\s+/);
-    if (tokens.length === 1) {
-      const asType = CALL_TYPES.find((c) => String(c.minutes) === tokens[0])?.minutes;
-      const resolved = resolveDateToken(tokens[0], today);
-      if (asType) type = asType;
-      else if (resolved) date = resolved;
-      else return t.say(usage);
-    } else if (tokens.length === 2) {
-      const asType = CALL_TYPES.find((c) => String(c.minutes) === tokens[1])?.minutes;
-      const resolved = resolveDateToken(tokens[0], today);
-      if (!resolved || !asType) return t.say(usage);
-      date = resolved;
-      type = asType;
-    } else {
-      return t.say(usage);
-    }
-  }
-
+  const settings = await getHostSettings(t.env.DB, nowMs);
   const bounds = hostDayBounds(date);
   const fetchStart = bounds.start - BUFFER_MS;
   const fetchEnd = bounds.end + BUFFER_MS;
@@ -3053,7 +3617,7 @@ async function handleTroubleshootCommand(t: Turn, arg: string | undefined) {
   } catch (error) {
     if (!(error instanceof GoogleError)) throw error;
     console.error(`telegram troubleshoot: freeBusy failed (${errorName(error)})`);
-    return t.say(GOOGLE_ERROR);
+    return { ok: false, text: GOOGLE_ERROR };
   }
   const [dateOverrides, rows, activeBusyRes] = await Promise.all([
     getDateOverrides(t.env.DB, date, date),
@@ -3086,8 +3650,9 @@ async function handleTroubleshootCommand(t: Turn, arg: string | undefined) {
     paused: settings.paused,
     dateOverrides,
   });
-  return t.say(
-    formatTroubleshootReport({
+  return {
+    ok: true,
+    text: formatTroubleshootReport({
       date,
       type,
       bookedCount,
@@ -3099,13 +3664,44 @@ async function handleTroubleshootCommand(t: Turn, arg: string | undefined) {
       busyBlocks: dayBusyBlocks,
       busyUnavailable: !activeBusyRes.ok,
     }),
-  );
+  };
+}
+
+async function handleTroubleshootCommand(t: Turn, arg: string | undefined) {
+  const nowMs = Date.now();
+  const today = hostDate(nowMs);
+  const settings = await getHostSettings(t.env.DB, nowMs);
+  const defaultDate = hostDate(nowMs + settings.noticeHours * 60 * MINUTE_MS);
+  const usage = `Use /troubleshoot [today|tomorrow|YYYY-MM-DD] [30|60], for example /troubleshoot ${defaultDate} 60.`;
+
+  let date = defaultDate;
+  let type: CallMinutes = CALL_TYPES[0].minutes;
+  if (arg) {
+    const tokens = arg.split(/\s+/);
+    if (tokens.length === 1) {
+      const asType = CALL_TYPES.find((c) => String(c.minutes) === tokens[0])?.minutes;
+      const resolved = resolveDateToken(tokens[0], today);
+      if (asType) type = asType;
+      else if (resolved) date = resolved;
+      else return t.say(usage);
+    } else if (tokens.length === 2) {
+      const asType = CALL_TYPES.find((c) => String(c.minutes) === tokens[1])?.minutes;
+      const resolved = resolveDateToken(tokens[0], today);
+      if (!resolved || !asType) return t.say(usage);
+      date = resolved;
+      type = asType;
+    } else {
+      return t.say(usage);
+    }
+  }
+  const report = await buildTroubleshootReport(t, date, type);
+  return t.say(report.text);
 }
 
 async function buildSlotsReport(
   t: Turn,
   arg: string | undefined,
-): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
+): Promise<{ ok: true; text: string; type: 30 | 60; days: number; paused?: boolean } | { ok: false; text: string }> {
   let type: CallMinutes = CALL_TYPES[0].minutes;
   let days = 7;
   if (arg) {
@@ -3127,7 +3723,7 @@ async function buildSlotsReport(
     const msg = settings.pauseMessage
       ? `Bookings are currently paused (${settings.pauseMessage}). Use /resume to reopen.`
       : 'Bookings are currently paused. Use /resume to reopen.';
-    return { ok: true, text: msg };
+    return { ok: true, text: msg, type, days, paused: true };
   }
   const nowMs = Date.now();
   const from = hostDate(nowMs);
@@ -3148,15 +3744,78 @@ async function buildSlotsReport(
     console.error(`telegram slots: freeBusy failed (${errorName(error)})`);
     return { ok: false, text: GOOGLE_ERROR };
   }
-  return { ok: true, text: formatSlotsReport(slots, type, days, t.env.SITE_URL) };
+  return { ok: true, text: formatSlotsReport(slots, type, days, t.env.SITE_URL), type, days };
 }
 
-async function handleSlotsCommand(t: Turn, arg: string | undefined) {
+async function handleSlotsCommand(t: Turn, arg: string | undefined, own: number) {
   const res = await buildSlotsReport(t, arg);
-  return t.say(res.text);
+  if (!res.ok || res.paused) return t.say(res.text);
+  await t.tg.sendMarkup(t.env, res.text, slotsKeyboard(res.type, res.days, false), own);
 }
 
-/** An owner message that is not a reply: dispatches known slash commands (DD-31, Phase 2, DD-46). Unknown slash commands get a fixed hint; non-slash text is ignored. */
+async function handleSyncCommand(t: Turn) {
+  const rec = await runManualSync(t, Date.now());
+  return t.say(formatSyncSummary(rec, true));
+}
+
+async function handleQuietCommand(t: Turn, arg: string | undefined, own: number) {
+  const nowMs = Date.now();
+  const current = await getQuietHoursSettings(t.env.DB);
+  if (arg === undefined) {
+    const msg = quietHoursMenuMessage(current, false);
+    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+    return;
+  }
+  const lower = arg.toLowerCase();
+  if (lower === 'on') {
+    await setQuietHoursEnabled(t.env.DB, true, nowMs);
+    return t.say(
+      `Quiet hours are now On (${formatBusyMinutes(current.startMin)}–${formatBusyMinutes(current.endMin)} ${HOST_TIME_ZONE_LABEL}).`,
+    );
+  }
+  if (lower === 'off') {
+    await setQuietHoursEnabled(t.env.DB, false, nowMs);
+    return t.say('Quiet hours are now Off.');
+  }
+  const m = QUIET_WINDOW_ARG_RE.exec(lower);
+  if (!m) return t.say(QUIET_HINT);
+  const sh = Number(m[1]);
+  const sm = Number(m[2]);
+  const eh = Number(m[3]);
+  const em = Number(m[4]);
+  if (sh > 23 || sm > 59 || eh > 23 || em > 59) return t.say(QUIET_HINT);
+  const startMin = sh * 60 + sm;
+  const endMin = eh * 60 + em;
+  if (startMin === endMin) return t.say(QUIET_HINT);
+  await setQuietHoursWindow(t.env.DB, startMin, endMin, nowMs);
+  return t.say(`Quiet hours set to ${formatBusyMinutes(startMin)}–${formatBusyMinutes(endMin)} ${HOST_TIME_ZONE_LABEL} (On).`);
+}
+
+async function handleStatsCommand(t: Turn, arg: string | undefined, own: number) {
+  let days = 30;
+  if (arg !== undefined) {
+    const cleaned = arg.replace(/d$/i, '').trim();
+    if (cleaned === '7' || cleaned === '30' || cleaned === '90') days = Number(cleaned);
+    else return t.say(STATS_HINT);
+  }
+  const nowMs = Date.now();
+  const stats = await bookingStatsSince(t.env.DB, nowMs - days * DAY_MS, days);
+  const msg = statsMessage(stats);
+  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+}
+
+async function handleHealthCommand(t: Turn, own: number) {
+  const msg = await buildHealthScreen(t, Date.now());
+  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+}
+
+async function handlePinCommand(t: Turn) {
+  const outcome = await createOrRefreshPinnedStatusBar(t.env, t.tg, Date.now(), { forceCreate: true });
+  if (outcome === 'failed') return t.say('Couldn’t pin live status bar, try again.');
+  return t.say(outcome === 'created' ? 'Pinned live status bar at top of chat.' : 'Refreshed pinned live status bar.');
+}
+
+/** An owner message that is not a reply: dispatches known slash commands (DD-31, Phase 2, DD-46, DD-49). Unknown slash commands get a fixed hint; non-slash text is ignored. */
 async function onCommand(t: Turn, text: string, own: number) {
   const match = CMD_RE.exec(text.trim());
   if (!match) return;
@@ -3168,6 +3827,7 @@ async function onCommand(t: Turn, text: string, own: number) {
       const hours = Number(NOTICE_ARG_RE.exec(arg)?.[1]);
       if (!isNoticeHours(hours)) return t.say(NOTICE_HINT);
       await setNoticeHours(t.env.DB, hours, Date.now());
+      await refreshPinnedStatusBar(t.env, t.tg, Date.now());
       return t.say(noticeSet(hours));
     }
     case 'start':
@@ -3177,6 +3837,8 @@ async function onCommand(t: Turn, text: string, own: number) {
       return handleUpcomingCommand(t, own);
     case 'busy':
       return handleBusyCommand(t, arg, own);
+    case 'sync':
+      return handleSyncCommand(t);
     case 'pause':
       return handlePauseCommand(t, arg, own);
     case 'resume':
@@ -3186,19 +3848,27 @@ async function onCommand(t: Turn, text: string, own: number) {
     case 'off':
       return handleOffCommand(t, arg, own);
     case 'hours':
-      return handleHoursCommand(t, arg);
+      return handleHoursCommand(t, arg, own);
     case 'clear':
       return handleClearCommand(t, arg, own);
     case 'troubleshoot':
       return handleTroubleshootCommand(t, arg);
     case 'slots':
-      return handleSlotsCommand(t, arg);
+      return handleSlotsCommand(t, arg, own);
     case 'link':
       return handleLinkCommand(t, arg, own);
     case 'links':
       return handleLinksCommand(t, own);
     case 'digest':
       return handleDigestCommand(t, arg, own);
+    case 'quiet':
+      return handleQuietCommand(t, arg, own);
+    case 'stats':
+      return handleStatsCommand(t, arg, own);
+    case 'health':
+      return handleHealthCommand(t, own);
+    case 'pin':
+      return handlePinCommand(t);
     case 'help':
       return t.say(HELP_TEXT);
     default:
@@ -3357,7 +4027,14 @@ export async function handleTelegram(request: Request, env: Env): Promise<Respon
     if (pressed !== null && isOwner(cq.from, cq.message?.chat)) {
       const id = typeof cq.id === 'string' ? cq.id : '';
       const pressedText = typeof cq.message?.text === 'string' ? cq.message.text : '';
-      await onButton({ env, request, tg, say: (text) => tg.answerCallback(env, id, text) }, cq.data, pressed, id, pressedText);
+      await onButton(
+        { env, request, tg, say: (text) => tg.answerCallback(env, id, text) },
+        cq.data,
+        pressed,
+        id,
+        pressedText,
+        cq.message?.reply_markup,
+      );
     }
     return ok();
   }

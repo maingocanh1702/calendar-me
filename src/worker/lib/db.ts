@@ -2566,3 +2566,126 @@ export async function pruneOldLinkPickerUses(db: D1Database, cutoffMs: number, l
     .all<{ tg_message_id: number }>();
   return results.length;
 }
+
+// ---- Repeat-guest context, booking stats & Hub counters (v2.3.0) ----
+
+export interface GuestHistorySummary {
+  pastConfirmedCount: number;
+  lastConfirmedStartUtc: number | null;
+}
+
+/**
+ * Counts completed past confirmed bookings (`end_utc <= nowMs`) for `guestEmail` (excluding `excludePublicId` when
+ * given) using `idx_bookings_email_status`. Never throws — returns zero counts on error so request cards never fail.
+ */
+export async function guestPastBookingSummary(
+  db: D1Database,
+  guestEmail: string,
+  excludePublicId?: string,
+  nowMs: number = Date.now(),
+): Promise<GuestHistorySummary> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MAX(start_utc) AS last_start
+           FROM bookings
+          WHERE guest_email = ?1
+            AND status = 'confirmed'
+            AND end_utc <= ?2
+            AND (?3 IS NULL OR public_id <> ?3)`,
+      )
+      .bind(guestEmail, nowMs, excludePublicId ?? null)
+      .first<{ cnt: number | null; last_start: number | null }>();
+    const pastConfirmedCount = Number(row?.cnt ?? 0);
+    const lastConfirmedStartUtc =
+      pastConfirmedCount > 0 && typeof row?.last_start === 'number' ? row.last_start : null;
+    return { pastConfirmedCount, lastConfirmedStartUtc };
+  } catch {
+    return { pastConfirmedCount: 0, lastConfirmedStartUtc: null };
+  }
+}
+
+export interface BookingStatsSummary {
+  days: number;
+  total: number;
+  pending: number;
+  confirmed: number;
+  declined: number;
+  expired: number;
+  cancelled: number;
+  rescheduled: number;
+  viaInvite: number;
+  byType: Record<number, number>;
+}
+
+/** Aggregates booking volume and outcome ratios created since `sinceMs` from D1 (`bookings`). */
+export async function bookingStatsSince(db: D1Database, sinceMs: number, days: number): Promise<BookingStatsSummary> {
+  const [agg, types] = await Promise.all([
+    db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+           SUM(CASE WHEN status = 'declined' THEN 1 ELSE 0 END) AS declined,
+           SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired,
+           SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+           SUM(CASE WHEN reschedule_count > 0 THEN 1 ELSE 0 END) AS rescheduled,
+           SUM(CASE WHEN invite_link_id IS NOT NULL THEN 1 ELSE 0 END) AS via_invite
+         FROM bookings
+        WHERE created_at >= ?1`,
+      )
+      .bind(sinceMs)
+      .first<{
+        total: number | null;
+        pending: number | null;
+        confirmed: number | null;
+        declined: number | null;
+        expired: number | null;
+        cancelled: number | null;
+        rescheduled: number | null;
+        via_invite: number | null;
+      }>(),
+    db
+      .prepare(
+        `SELECT type, COUNT(*) AS cnt
+           FROM bookings
+          WHERE created_at >= ?1 AND status = 'confirmed'
+          GROUP BY type
+          ORDER BY type ASC`,
+      )
+      .bind(sinceMs)
+      .all<{ type: number; cnt: number }>(),
+  ]);
+  const byType: Record<number, number> = {};
+  for (const r of types.results) byType[r.type] = Number(r.cnt ?? 0);
+  return {
+    days,
+    total: Number(agg?.total ?? 0),
+    pending: Number(agg?.pending ?? 0),
+    confirmed: Number(agg?.confirmed ?? 0),
+    declined: Number(agg?.declined ?? 0),
+    expired: Number(agg?.expired ?? 0),
+    cancelled: Number(agg?.cancelled ?? 0),
+    rescheduled: Number(agg?.rescheduled ?? 0),
+    viaInvite: Number(agg?.via_invite ?? 0),
+    byType,
+  };
+}
+
+/** Counts active (unrevoked, unexpired, unused) invite links for the Hub overview. Never throws. */
+export async function activeInviteLinkCount(db: D1Database, nowMs: number): Promise<number> {
+  try {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+           FROM invite_links
+          WHERE revoked_at IS NULL AND expires_at > ?1 AND uses_count < max_uses`,
+      )
+      .bind(nowMs)
+      .first<{ cnt: number | null }>();
+    return Number(row?.cnt ?? 0);
+  } catch {
+    return 0;
+  }
+}
