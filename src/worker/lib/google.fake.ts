@@ -4,7 +4,7 @@ import fakeBusy from '../../../dev/fake-busy.json';
 import { expandBusyOccurrences } from './busy-rules';
 import { listAllActiveBusyBlocks } from './db';
 import type { Env } from './env';
-import type { BusyEventInput, EventPresence } from './google';
+import type { BusyEventInput, CalendarBusyEvent, EventPresence } from './google';
 import { buildAttendees, buildEventDescription, type GoogleBooking, type ManageUrls } from './google-event';
 import { MINUTE_MS } from './time';
 
@@ -32,6 +32,29 @@ export async function getBusy(env: Env, fromMs: number, toMs: number): Promise<A
     }
   }
   return intervals;
+}
+
+export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number): Promise<CalendarBusyEvent[]> {
+  const now = Date.now();
+  const events: CalendarBusyEvent[] = fakeBusy
+    .map(({ startInMinutes, durationMinutes }) => {
+      const start = now + startInMinutes * MINUTE_MS;
+      return { start, end: start + durationMinutes * MINUTE_MS, summary: 'Calendar event' };
+    })
+    .filter((block) => block.start < toMs && block.end > fromMs);
+  let blocks;
+  try {
+    blocks = await listAllActiveBusyBlocks(env.DB, fromMs);
+  } catch (error) {
+    if (isMissingBusyTableError(error)) return events;
+    throw error;
+  }
+  for (const block of blocks) {
+    for (const occ of expandBusyOccurrences(block, fromMs, toMs)) {
+      events.push({ start: occ.start, end: occ.end, summary: block.title });
+    }
+  }
+  return events;
 }
 
 const record = (env: Env, kind: string, payload: object) =>

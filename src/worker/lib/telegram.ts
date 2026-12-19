@@ -21,10 +21,12 @@ import {
   addCalendarDays,
   BUSY_WEEKDAY_LABELS,
   clipAndMergeDayBusy,
+  computeBlockableFreeGaps,
   formatBusyDuration,
   formatBusyMinutes,
   formatBusySummaryLine,
   formatDayBusyRanges,
+  formatDayTimeline,
   hasIntervalOverlap,
   isoWeekdayOf,
   isRangeFullyCovered,
@@ -1421,7 +1423,8 @@ export function busyStartPickerMessage(
   calendarBusy?: DayCalendarBusy,
   showAll = false,
 ) {
-  const mergedBusy = calendarBusy && !calendarBusy.unavailable ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
+  const calendarLoaded = calendarBusy !== undefined && !calendarBusy.unavailable;
+  const mergedBusy = calendarLoaded ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
   const timeButtons: InlineButton[] = [];
   let hiddenBusyCount = 0;
   for (let m = OPEN_START_MIN; m <= OPEN_END_MIN - START_STEP_MIN; m += START_STEP_MIN) {
@@ -1432,13 +1435,27 @@ export function busyStartPickerMessage(
     if (alreadyBusy) {
       hiddenBusyCount += 1;
       if (!showAll) continue;
-      timeButtons.push({ text: `·${formatBusyMinutes(m)}`, callback_data: `b:s:${date}:${m}:${opId}` });
+      timeButtons.push({ text: `⛔ ${formatBusyMinutes(m)}`, callback_data: `b:s:${date}:${m}:${opId}` });
       continue;
     }
-    timeButtons.push({ text: formatBusyMinutes(m), callback_data: `b:s:${date}:${m}:${opId}` });
+    const label = calendarLoaded ? `🟢 ${formatBusyMinutes(m)}` : formatBusyMinutes(m);
+    timeButtons.push({ text: label, callback_data: `b:s:${date}:${m}:${opId}` });
   }
+  const cols = calendarLoaded ? 3 : 4;
   const rows: InlineButton[][] = [];
-  for (let i = 0; i < timeButtons.length; i += 4) rows.push(timeButtons.slice(i, i + 4));
+  for (let i = 0; i < timeButtons.length; i += cols) rows.push(timeButtons.slice(i, i + cols));
+  if (calendarLoaded && !showAll && mergedBusy.length > 0) {
+    for (const gap of computeBlockableFreeGaps(date, mergedBusy, nowMs)) {
+      const range = `${formatBusyMinutes(gap.startMin)}–${formatBusyMinutes(gap.endMin)}`;
+      const dur = formatBusyDuration(gap.start, gap.end);
+      rows.push([
+        {
+          text: `⛔ Block ${range} (${dur})`,
+          callback_data: `b:e:${date}:${gap.startMin}:${gap.endMin}:${opId}`,
+        },
+      ]);
+    }
+  }
   const canFullDay = hostTimeToMs(date, OPEN_END_MIN) > nowMs;
   const remainingOpenStart = Math.max(hostTimeToMs(date, OPEN_START_MIN), nowMs);
   const fullDayAlreadyBusy =
@@ -1464,23 +1481,24 @@ export function busyStartPickerMessage(
     { text: '← Dates', callback_data: `b:d:0:${opId}` },
     { text: 'Cancel', callback_data: `b:x:${opId}` },
   ]);
-  const header = `Block busy time · Step 2 of 4: Start time on ${formatHostDayLabel(date)} (${HOST_TIME_ZONE_LABEL})`;
-  const lines: string[] = [header];
+  const lines: string[] = [
+    `⛔ Block busy · ${formatHostDayLabel(date)} (${HOST_TIME_ZONE_LABEL})`,
+    'Step 2 of 4 · Pick start time',
+  ];
   if (calendarBusy?.unavailable) {
-    lines.push('', '⚠️ Couldn’t load Google Calendar busy times — showing all open times.');
-  } else if (mergedBusy.length > 0) {
-    lines.push('', `📅 Busy on Calendar: ${formatDayBusyRanges(date, mergedBusy)}`);
+    lines.push(HUB_DIVIDER, '⚠️ Couldn’t load Google Calendar busy times — showing all open times.');
+  } else if (calendarLoaded) {
+    lines.push(HUB_DIVIDER, formatDayTimeline(date, mergedBusy, calendarBusy.events));
     if (hiddenBusyCount > 0) {
-      lines.push(
-        showAll
-          ? 'Showing all times (· = already busy on Calendar).'
-          : timeButtons.length > 0
-            ? 'Showing free times only.'
-            : 'All remaining open hours are already busy on Google Calendar. Tap "Show all times" if you still want to add a recurring or overlapping block.',
-      );
+      if (showAll) {
+        lines.push('', 'Showing all times (⛔ busy · 🟢 free).');
+      } else if (timeButtons.length === 0) {
+        lines.push(
+          '',
+          'All remaining open hours are already busy on Google Calendar. Tap "Show all times" if you still want to add a recurring or overlapping block.',
+        );
+      }
     }
-  } else if (calendarBusy !== undefined) {
-    lines.push('', '📅 Google Calendar: free all day');
   }
   if (timeButtons.length === 0 && hiddenBusyCount === 0) {
     lines.push('', 'No open-hour start times left on this date. Pick another date or type /busy HH:MM-HH:MM.');
@@ -1495,7 +1513,8 @@ export function busyDurationPickerMessage(
   opId: string,
   calendarBusy?: DayCalendarBusy,
 ) {
-  const mergedBusy = calendarBusy && !calendarBusy.unavailable ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
+  const calendarLoaded = calendarBusy !== undefined && !calendarBusy.unavailable;
+  const mergedBusy = calendarLoaded ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
   const startMs = hostTimeToMs(date, startMin);
   const buttons: InlineButton[] = [];
   const usedEnds = new Set<number>();
@@ -1544,15 +1563,15 @@ export function busyDurationPickerMessage(
     { text: '← Start time', callback_data: `b:dt:${date}:${opId}` },
     { text: 'Cancel', callback_data: `b:x:${opId}` },
   ]);
-  const header = `Block busy time · Step 3 of 4: Duration on ${formatHostDayLabel(date)} from ${formatBusyMinutes(startMin)} (${HOST_TIME_ZONE_LABEL})`;
-  const lines: string[] = [header];
+  const lines: string[] = [
+    `⛔ Block busy · ${formatHostDayLabel(date)} (${HOST_TIME_ZONE_LABEL})`,
+    `Step 3 of 4 · Duration from ${formatBusyMinutes(startMin)}`,
+  ];
   if (calendarBusy?.unavailable) {
-    lines.push('', '⚠️ Couldn’t load Google Calendar busy times.');
-  } else if (mergedBusy.length > 0) {
-    lines.push('', `📅 Busy on Calendar: ${formatDayBusyRanges(date, mergedBusy)}`);
-    if (anyOverlap) lines.push('(⚠️ = overlaps existing Calendar busy time)');
-  } else if (calendarBusy !== undefined) {
-    lines.push('', '📅 Google Calendar: free all day');
+    lines.push(HUB_DIVIDER, '⚠️ Couldn’t load Google Calendar busy times.');
+  } else if (calendarLoaded) {
+    lines.push(HUB_DIVIDER, formatDayTimeline(date, mergedBusy, calendarBusy.events));
+    if (anyOverlap) lines.push('', '(⚠️ = overlaps existing Calendar busy time)');
   }
   return { text: lines.join('\n'), reply_markup: { inline_keyboard: rows } };
 }

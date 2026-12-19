@@ -6,15 +6,18 @@ import {
   addCalendarDays,
   buildBusyRecurrence,
   buildCustomWeeklyRecurrence,
+  buildDayTimeline,
   BUSY_DEFAULT_TITLE,
   BUSY_TITLE_MAX,
   cleanBusyTitle,
   clipAndMergeDayBusy,
+  computeBlockableFreeGaps,
   expandBusyOccurrences,
   formatBusyDuration,
   formatBusyMinutes,
   formatBusySummaryLine,
   formatDayBusyRanges,
+  formatDayTimeline,
   hasIntervalOverlap,
   isoWeekdayOf,
   isRangeFullyCovered,
@@ -22,6 +25,7 @@ import {
   overlappingIntervals,
   parseBusyCommand,
   resolveDateToken,
+  subtractIntervals,
   zoneTimeToMs,
 } from '../src/worker/lib/busy-rules';
 import {
@@ -710,40 +714,58 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
     expect(formatDayBusyRanges(day, subMin)).toBe('10:00–10:01');
   });
 
-  it('BR30 busyStartPickerMessage hides covered busy slots by default, supports showAll toggle, all-day busy, and fail-open', () => {
+  it('BR30 busyStartPickerMessage hides covered busy slots by default, shows 🔴/🟢 timeline + 1-tap gap shortcuts + 3-col ⛔/🟢 showAll, and fails open', () => {
     const day = '2027-01-12';
     const op = 'opcal01';
     const cal = {
       intervals: [
-        { start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 10 * 60 + 30) },
-        { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60) },
+        { start: hostTimeToMs(day, 8 * 60 + 30), end: hostTimeToMs(day, 12 * 60) },
+        { start: hostTimeToMs(day, 13 * 60 + 30), end: hostTimeToMs(day, 16 * 60) },
+      ],
+      events: [
+        { start: hostTimeToMs(day, 8 * 60 + 30), end: hostTimeToMs(day, 10 * 60), summary: 'Weekly sync' },
+        { start: hostTimeToMs(day, 10 * 60), end: hostTimeToMs(day, 12 * 60), summary: 'Deep work' },
       ],
     };
 
     const freeView = busyStartPickerMessage(day, NOW, op, cal, false);
-    const freeLabels = freeView.reply_markup.inline_keyboard.flat().map((b) => b.text);
-    expect(freeView.text).toContain('📅 Busy on Calendar: 09:00–10:30, 14:00–15:00');
-    expect(freeView.text).toContain('Showing free times only.');
-    expect(freeLabels).not.toContain('09:00');
-    expect(freeLabels).not.toContain('09:30');
-    expect(freeLabels).not.toContain('10:00');
-    expect(freeLabels).toContain('10:30');
-    expect(freeLabels).not.toContain('14:00');
-    expect(freeLabels).not.toContain('14:30');
-    expect(freeLabels).toContain('15:00');
+    const freeFlat = freeView.reply_markup.inline_keyboard.flat();
+    const freeLabels = freeFlat.map((b) => b.text);
+    expect(freeView.text).toContain('🔴 08:30–10:00 · Weekly sync (1h 30m)');
+    expect(freeView.text).toContain('🔴 10:00–12:00 · Deep work (2h)');
+    expect(freeView.text).toContain('🟢 12:00–13:30 · Free (1h 30m)');
+    expect(freeView.text).toContain('🔴 13:30–16:00 · Busy (2h 30m)');
+    expect(freeView.text).toContain('🟢 16:00–17:00 · Free (1h)');
+    expect(freeLabels).not.toContain('⛔ 09:00');
+    expect(freeLabels).not.toContain('🟢 09:00');
+    expect(freeLabels).toContain('🟢 12:00');
+    expect(freeLabels).toContain('🟢 12:30');
+    expect(freeLabels).toContain('🟢 13:00');
+    expect(freeLabels).not.toContain('🟢 13:30');
+    expect(freeLabels).toContain('🟢 16:00');
+    expect(freeFlat).toContainEqual({
+      text: '⛔ Block 12:00–13:30 (1h 30m)',
+      callback_data: `b:e:${day}:720:810:${op}`,
+    });
+    expect(freeFlat).toContainEqual({
+      text: '⛔ Block 16:00–17:00 (1h)',
+      callback_data: `b:e:${day}:960:1020:${op}`,
+    });
     expect(freeLabels).toContain('Full day (09:00–17:00)');
-    expect(freeView.reply_markup.inline_keyboard.flat()).toContainEqual({
+    expect(freeFlat).toContainEqual({
       text: 'Show all times (incl. busy)',
       callback_data: `b:dta:${day}:${op}`,
     });
 
     const allView = busyStartPickerMessage(day, NOW, op, cal, true);
     const allLabels = allView.reply_markup.inline_keyboard.flat().map((b) => b.text);
-    expect(allView.text).toContain('Showing all times (· = already busy on Calendar).');
-    expect(allLabels).toContain('·09:00');
-    expect(allLabels).toContain('·10:00');
-    expect(allLabels).toContain('10:30');
-    expect(allLabels).toContain('·14:00');
+    expect(allView.text).toContain('Showing all times (⛔ busy · 🟢 free).');
+    expect(allLabels).toContain('⛔ 09:00');
+    expect(allLabels).toContain('⛔ 11:30');
+    expect(allLabels).toContain('🟢 12:00');
+    expect(allLabels).toContain('⛔ 13:30');
+    expect(allLabels).toContain('🟢 16:00');
+    expect(allView.reply_markup.inline_keyboard[0]).toHaveLength(3);
     expect(allView.reply_markup.inline_keyboard.flat()).toContainEqual({
       text: 'Free times only',
       callback_data: `b:dt:${day}:${op}`,
@@ -762,7 +784,7 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
     expect(unavailable.reply_markup.inline_keyboard.flat().map((b) => b.text)).toContain('09:00');
   });
 
-  it('BR31 busyDurationPickerMessage marks overlapping durations with ⚠️ and adds Until HH:MM (next busy) shortcut when not already in grid', () => {
+  it('BR31 busyDurationPickerMessage renders 🔴/🟢 timeline, marks overlapping durations with ⚠️, and adds Until HH:MM (next busy) shortcut', () => {
     const day = '2027-01-12';
     const op = 'opdur02';
     const cal = {
@@ -770,11 +792,15 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
         { start: hostTimeToMs(day, 11 * 60 + 45), end: hostTimeToMs(day, 12 * 60 + 30) },
         { start: hostTimeToMs(day, 15 * 60), end: hostTimeToMs(day, 16 * 60) },
       ],
+      events: [
+        { start: hostTimeToMs(day, 11 * 60 + 45), end: hostTimeToMs(day, 12 * 60 + 30), summary: 'Lunch with Alex' },
+      ],
     };
     const msg = busyDurationPickerMessage(day, 10 * 60, NOW, op, cal);
     const flat = msg.reply_markup.inline_keyboard.flat();
     const labels = flat.map((b) => b.text);
-    expect(msg.text).toContain('📅 Busy on Calendar: 11:45–12:30, 15:00–16:00');
+    expect(msg.text).toContain('🔴 11:45–12:30 · Lunch with Alex (45m)');
+    expect(msg.text).toContain('🔴 15:00–16:00 · Busy (1h)');
     expect(msg.text).toContain('⚠️ = overlaps existing Calendar busy time');
     expect(labels).toContain('30m (→ 10:30)');
     expect(labels).toContain('1.5h (→ 11:30)');
@@ -782,6 +808,54 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
     expect(labels).toContain('Until 17:00 ⚠️');
     expect(msg.reply_markup.inline_keyboard).toContainEqual([
       { text: 'Until 11:45 (next busy)', callback_data: `b:e:${day}:600:705:${op}` },
+    ]);
+  });
+
+  it('BR32 buildDayTimeline, formatDayTimeline, subtractIntervals, and computeBlockableFreeGaps keep freeBusy authoritative, preserve emoji boundaries, and handle mid-day gaps', () => {
+    const day = '2027-01-12';
+    const mergedBusy = clipAndMergeDayBusy(day, [
+      { start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 11 * 60) },
+      { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60) },
+    ]);
+    const rawEvents = [
+      { start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 10 * 60), summary: `${'A'.repeat(30)}🚀 launch review` },
+      { start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 10 * 60), summary: `${'A'.repeat(30)}🚀 launch review` },
+      { start: hostTimeToMs(day, 12 * 60), end: hostTimeToMs(day, 13 * 60), summary: 'Phantom free event' },
+    ];
+    const timeline = buildDayTimeline(day, mergedBusy, rawEvents);
+    expect(timeline.some((e) => e.kind === 'busy' && e.label.includes('Phantom'))).toBe(false);
+    const formatted = formatDayTimeline(day, mergedBusy, rawEvents);
+    expect(formatted).toContain(`🔴 09:00–10:00 · ${'A'.repeat(30)}🚀… (1h)`);
+    expect(formatted.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')).not.toMatch(/[\uD800-\uDFFF]/);
+    expect(formatted).toContain('🔴 10:00–11:00 · Busy (1h)');
+    expect(formatted).toContain('🟢 11:00–14:00 · Free (3h)');
+    expect(formatted).toContain('🔴 14:00–15:00 · Busy (1h)');
+    expect(formatted).toContain('🟢 15:00–17:00 · Free (2h)');
+
+    expect(formatDayTimeline(day, [])).toBe('🟢 09:00–17:00 · Free all day (8h)');
+
+    const eveningOnly = clipAndMergeDayBusy(day, [{ start: hostTimeToMs(day, 19 * 60), end: hostTimeToMs(day, 21 * 60) }]);
+    expect(computeBlockableFreeGaps(day, eveningOnly, NOW)).toEqual([]);
+
+    const midDayNow = hostTimeToMs(day, 12 * 60 + 10);
+    const midGaps = computeBlockableFreeGaps(day, mergedBusy, midDayNow);
+    expect(midGaps.map((g) => [g.startMin, g.endMin])).toEqual([
+      [12 * 60 + 30, 14 * 60],
+      [15 * 60, 17 * 60],
+    ]);
+
+    expect(
+      subtractIntervals(
+        [{ start: 10, end: 50 }],
+        [
+          { start: 0, end: 15 },
+          { start: 25, end: 35 },
+          { start: 45, end: 60 },
+        ],
+      ),
+    ).toEqual([
+      { start: 15, end: 25 },
+      { start: 35, end: 45 },
     ]);
   });
 });

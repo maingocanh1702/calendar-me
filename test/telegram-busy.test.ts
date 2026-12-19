@@ -59,6 +59,7 @@ let busyInsert: (body: Record<string, unknown>) => Response | Promise<Response>;
 let busyGet: (eventId: string) => Response | Promise<Response>;
 let busyDelete: (eventId: string) => Response | Promise<Response>;
 let freeBusy: () => Response | Promise<Response>;
+let busyEventsList: (calendarId: string) => Response | Promise<Response>;
 
 beforeEach(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
@@ -85,6 +86,7 @@ beforeEach(async () => {
   busyGet = () => new Response(null, { status: 404 });
   busyDelete = () => new Response(null, { status: 204 });
   freeBusy = () => Response.json({ calendars: { primary: { busy: [] } } });
+  busyEventsList = () => Response.json({ items: [] });
   vi.stubGlobal('fetch', async (resource: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(resource, init);
     const bodyText = await request.text();
@@ -92,6 +94,10 @@ beforeEach(async () => {
     calls.push(call);
     if (call.url === TOKEN_URL) return Response.json({ access_token: 'test-access', expires_in: 3600 });
     if (call.url === FREEBUSY_URL) return freeBusy();
+    const listMatch = /^https:\/\/www\.googleapis\.com\/calendar\/v3\/calendars\/([^/]+)\/events\?/.exec(call.url);
+    if (listMatch && call.method === 'GET') {
+      return busyEventsList(decodeURIComponent(listMatch[1]));
+    }
     if (call.url === BUSY_INSERT_URL && call.method === 'POST') return busyInsert(JSON.parse(bodyText) as Record<string, unknown>);
     if (call.url.startsWith(EVENT_URL) && call.method === 'GET') {
       const eventId = decodeURIComponent(call.url.slice(EVENT_URL.length).split('?')[0]);
@@ -2149,7 +2155,7 @@ describe('Telegram /busy end-to-end & edge cases', () => {
     expect(bot().some((c) => c.method === 'sendMessage' && String(c.text).includes('already passed'))).toBe(true);
   });
 
-  it('TB43 Step 2 & Step 3 sync live Google Calendar freeBusy (multi-calendar): hides busy slots, toggles Show all times, flags ⚠️ durations & offers next-busy shortcut', async () => {
+  it('TB43 Step 2 & Step 3 sync live Google Calendar freeBusy + event titles (multi-calendar): 🔴/🟢 timeline, 1-tap gap block, 3-col ⛔/🟢 toggle & ⚠️ durations', async () => {
     const multiEnv: Env = { ...PROD, GOOGLE_CALENDAR_IDS: 'primary,work@example.com' };
     freeBusy = () =>
       Response.json({
@@ -2172,33 +2178,61 @@ describe('Telegram /busy end-to-end & edge cases', () => {
           },
         },
       });
+    busyEventsList = (calId) => {
+      if (calId === 'primary') {
+        return Response.json({
+          items: [
+            {
+              summary: 'Weekly sync',
+              status: 'confirmed',
+              start: { dateTime: new Date(hostTimeToMs(D, 9 * 60)).toISOString() },
+              end: { dateTime: new Date(hostTimeToMs(D, 10 * 60 + 30)).toISOString() },
+            },
+          ],
+        });
+      }
+      return new Response('forbidden', { status: 403 });
+    };
 
     calls = [];
     await hook(press(`b:dt:${D}:${OP}`), { env: multiEnv });
-    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    expect(bot()[0].text).toContain('🔴 09:00–10:30 · Weekly sync (1h 30m)');
+    expect(bot()[0].text).toContain('🟢 10:30–13:45 · Free (3h 15m)');
+    expect(bot()[0].text).toContain('🔴 13:45–15:00 · Busy (1h 15m)');
+    expect(bot()[0].text).toContain('🟢 15:00–17:00 · Free (2h)');
     const step2Btns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
-    expect(step2Btns.map((b) => b.text)).not.toContain('09:00');
-    expect(step2Btns.map((b) => b.text)).not.toContain('10:00');
-    expect(step2Btns.map((b) => b.text)).toContain('10:30');
-    expect(step2Btns.map((b) => b.text)).not.toContain('14:00');
-    expect(step2Btns.map((b) => b.text)).toContain('15:00');
+    expect(step2Btns.map((b) => b.text)).not.toContain('⛔ 09:00');
+    expect(step2Btns.map((b) => b.text)).not.toContain('🟢 09:00');
+    expect(step2Btns.map((b) => b.text)).toContain('🟢 10:30');
+    expect(step2Btns.map((b) => b.text)).not.toContain('🟢 14:00');
+    expect(step2Btns.map((b) => b.text)).toContain('🟢 15:00');
+    expect(step2Btns).toContainEqual({ text: '⛔ Block 10:30–13:45 (3h 15m)', callback_data: `b:e:${D}:630:825:${OP}` });
+    expect(step2Btns).toContainEqual({ text: '⛔ Block 15:00–17:00 (2h)', callback_data: `b:e:${D}:900:1020:${OP}` });
     expect(step2Btns).toContainEqual({ text: 'Show all times (incl. busy)', callback_data: `b:dta:${D}:${OP}` });
 
     calls = [];
     await hook(press(`b:dta:${D}:${OP}`), { env: multiEnv });
-    const allBtns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
-    expect(allBtns.map((b) => b.text)).toContain('·09:00');
-    expect(allBtns.map((b) => b.text)).toContain('·14:00');
+    const allKb = (bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard;
+    expect(allKb[0]).toHaveLength(3);
+    const allBtns = allKb.flat();
+    expect(allBtns.map((b) => b.text)).toContain('⛔ 09:00');
+    expect(allBtns.map((b) => b.text)).toContain('⛔ 14:00');
+    expect(allBtns.map((b) => b.text)).toContain('🟢 10:30');
     expect(allBtns).toContainEqual({ text: 'Free times only', callback_data: `b:dt:${D}:${OP}` });
 
     calls = [];
     await hook(press(`b:s:${D}:660:${OP}`), { env: multiEnv });
-    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    expect(bot()[0].text).toContain('🔴 09:00–10:30 · Weekly sync (1h 30m)');
     const step3Btns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
     expect(step3Btns.map((b) => b.text)).toContain('2.5h (→ 13:30)');
     expect(step3Btns).toContainEqual({ text: 'Until 13:45 (next busy)', callback_data: `b:e:${D}:660:825:${OP}` });
     expect(step3Btns.map((b) => b.text)).toContain('3h (→ 14:00) ⚠️');
     expect(step3Btns.map((b) => b.text)).toContain('Until 17:00 ⚠️');
+
+    calls = [];
+    await hook(press(`b:e:${D}:630:825:${OP}`), { env: multiEnv });
+    expect(bot()[0].text).toContain(`10:30–13:45 ${HOST_TIME_ZONE_LABEL} (3h 15m)`);
+    expect(bot()[0].text).not.toContain('Calendar already busy');
 
     calls = [];
     await hook(press(`b:e:${D}:660:825:${OP}`), { env: multiEnv });
@@ -2211,7 +2245,7 @@ describe('Telegram /busy end-to-end & edge cases', () => {
 
     calls = [];
     await hook(press(`b:back:${OP}:${await revOf()}`), { env: multiEnv });
-    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    expect(bot()[0].text).toContain('🔴 09:00–10:30 · Weekly sync (1h 30m)');
     expect(bot().every((b) => !('parse_mode' in b))).toBe(true);
   });
 
@@ -2279,12 +2313,14 @@ describe('Telegram /busy end-to-end & edge cases', () => {
       text: string;
       reply_markup: { inline_keyboard: Array<Array<{ text: string }>> };
     };
-    expect(lastEdit.text).toContain('📅 Busy on Calendar: 10:00–11:30');
+    expect(lastEdit.text).toContain('🔴 10:00–11:30 · Deep work (1h 30m)');
     const labels = lastEdit.reply_markup.inline_keyboard.flat().map((b) => b.text);
-    expect(labels).not.toContain('10:00');
-    expect(labels).not.toContain('10:30');
-    expect(labels).not.toContain('11:00');
-    expect(labels).toContain('11:30');
+    expect(labels).not.toContain('🟢 10:00');
+    expect(labels).not.toContain('🟢 10:30');
+    expect(labels).not.toContain('🟢 11:00');
+    expect(labels).toContain('🟢 11:30');
+    expect(labels).toContain('⛔ Block 09:00–10:00 (1h)');
+    expect(labels).toContain('⛔ Block 11:30–17:00 (5h 30m)');
   });
 
   it('TB47 concurrent Cancel and double-tap races during in-flight freeBusy never overwrite newer Step 2/3/4 views', async () => {

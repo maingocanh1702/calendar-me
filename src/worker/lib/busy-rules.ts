@@ -1,7 +1,7 @@
 // Pure host busy-time rules (DD-45, Phase 6): date-token resolver, 1-line `/busy` parser,
 // RFC 5545 RRULE builders for presets & custom weekdays, DST-safe occurrence expander, and formatters.
 // Leaf module: zero I/O, zero network, all wall-clock conversions anchored to HOST_TIME_ZONE via hostTimeToMs().
-import { HOST_TIME_ZONE, HOST_TIME_ZONE_LABEL, OPEN_END_MIN, OPEN_START_MIN } from '../../data/meet';
+import { HOST_TIME_ZONE, HOST_TIME_ZONE_LABEL, OPEN_END_MIN, OPEN_START_MIN, START_STEP_MIN } from '../../data/meet';
 import { clean } from './security';
 import { DAY_MS, formatInZone, hostTimeToMs, isRealDate, MINUTE_MS } from './time';
 
@@ -864,11 +864,30 @@ export interface BusyInterval {
   end: number;
 }
 
+export interface NamedBusyEvent {
+  start: number;
+  end: number;
+  summary: string;
+}
+
 export interface DayCalendarBusy {
   /** Busy intervals for a host date (clipped & merged internally by pickers if raw). */
   intervals: readonly BusyInterval[];
+  /** Optional named opaque events overlapping the day (private owner-only Telegram display). */
+  events?: readonly NamedBusyEvent[];
   /** True when Google Calendar `freeBusy` failed so the picker fails open with a warning. */
   unavailable?: boolean;
+}
+
+export type DayTimelineEntry =
+  | { kind: 'busy'; start: number; end: number; label: string }
+  | { kind: 'free'; start: number; end: number };
+
+export interface BlockableFreeGap {
+  start: number;
+  end: number;
+  startMin: number;
+  endMin: number;
 }
 
 /** Clips `raw` UTC intervals to `[00:00, 24:00]` of host `date`, sorts ascending, and merges touching/overlapping spans. */
@@ -950,4 +969,173 @@ export function formatDayBusyRanges(date: string, merged: readonly BusyInterval[
   const shown = merged.slice(0, maxShown).map((b) => `${fmtStart(b.start)}–${fmtEnd(b.end)}`);
   const extra = merged.length - shown.length;
   return extra > 0 ? `${shown.join(', ')} (+${extra} more)` : shown.join(', ');
+}
+
+/** Subtracts sorted disjoint `cut` intervals from sorted disjoint `base` intervals (`base \ cut`). */
+export function subtractIntervals(base: readonly BusyInterval[], cut: readonly BusyInterval[]): BusyInterval[] {
+  const out: BusyInterval[] = [];
+  for (const b of base) {
+    if (b.end <= b.start) continue;
+    let cursor = b.start;
+    for (const c of cut) {
+      if (c.end <= cursor) continue;
+      if (c.start >= b.end) break;
+      if (c.start > cursor) out.push({ start: cursor, end: c.start });
+      if (c.end > cursor) cursor = c.end;
+      if (cursor >= b.end) break;
+    }
+    if (cursor < b.end) out.push({ start: cursor, end: b.end });
+  }
+  return out;
+}
+
+const TIMELINE_TITLE_MAX = 32;
+
+function shortenTimelineTitle(raw: string): string {
+  const cleaned = clean(raw).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return BUSY_DEFAULT_TITLE;
+  const chars = Array.from(cleaned);
+  if (chars.length <= TIMELINE_TITLE_MAX) return cleaned;
+  let end = TIMELINE_TITLE_MAX - 1;
+  while (end > 1 && (chars[end - 1] === '\u200d' || chars[end] === '\u200d' || chars[end] === '\ufe0f')) {
+    end -= 1;
+  }
+  return `${chars.slice(0, end).join('').trimEnd()}…`;
+}
+
+/**
+ * Builds a chronological day timeline combining `freeBusy`-verified named events, unnamed `freeBusy` fallback
+ * blocks (`Busy`), and remaining free gaps inside `[openStartMin, openEndMin]`.
+ * `mergedBusy` stays the single source of truth: named events are intersected with `mergedBusy` so `events.list`
+ * can never invent busy time that `freeBusy` says is free.
+ */
+export function buildDayTimeline(
+  date: string,
+  mergedBusy: readonly BusyInterval[],
+  rawEvents: readonly NamedBusyEvent[] = [],
+  openStartMin = OPEN_START_MIN,
+  openEndMin = OPEN_END_MIN,
+): DayTimelineEntry[] {
+  const dayStart = hostTimeToMs(date, 0);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  const openStartMs = hostTimeToMs(date, openStartMin);
+  const openEndMs = hostTimeToMs(date, openEndMin);
+
+  const namedEntries: Array<{ kind: 'busy'; start: number; end: number; label: string }> = [];
+  const seen = new Set<string>();
+  for (const ev of rawEvents) {
+    if (!Number.isFinite(ev.start) || !Number.isFinite(ev.end) || ev.end <= ev.start) continue;
+    const clippedStart = Math.max(dayStart, ev.start);
+    const clippedEnd = Math.min(dayEnd, ev.end);
+    if (clippedEnd <= clippedStart) continue;
+    const label = shortenTimelineTitle(ev.summary);
+    for (const m of overlappingIntervals(clippedStart, clippedEnd, mergedBusy)) {
+      const start = Math.max(clippedStart, m.start);
+      const end = Math.min(clippedEnd, m.end);
+      if (end <= start) continue;
+      const key = `${start}:${end}:${label.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      namedEntries.push({ kind: 'busy', start, end, label });
+    }
+  }
+
+  const covered = clipAndMergeDayBusy(date, namedEntries);
+  const uncovered = subtractIntervals(mergedBusy, covered);
+  const busyEntries: DayTimelineEntry[] = [
+    ...namedEntries,
+    ...uncovered.map((u) => ({ kind: 'busy' as const, start: u.start, end: u.end, label: BUSY_DEFAULT_TITLE })),
+  ];
+  const freeEntries: DayTimelineEntry[] = subtractIntervals([{ start: openStartMs, end: openEndMs }], mergedBusy).map((f) => ({
+    kind: 'free' as const,
+    start: f.start,
+    end: f.end,
+  }));
+
+  return [...busyEntries, ...freeEntries].sort(
+    (a, b) => a.start - b.start || (a.kind === b.kind ? a.end - b.end : a.kind === 'busy' ? -1 : 1),
+  );
+}
+
+/** Formats the chronological `🔴 Busy / 🟢 Free` timeline lines for private owner Telegram pickers. */
+export function formatDayTimeline(
+  date: string,
+  mergedBusy: readonly BusyInterval[],
+  rawEvents: readonly NamedBusyEvent[] = [],
+  maxLines = 10,
+): string {
+  const openStartMs = hostTimeToMs(date, OPEN_START_MIN);
+  const openEndMs = hostTimeToMs(date, OPEN_END_MIN);
+  if (mergedBusy.length === 0) {
+    return `🟢 ${formatBusyMinutes(OPEN_START_MIN)}–${formatBusyMinutes(OPEN_END_MIN)} · Free all day (${formatBusyDuration(openStartMs, openEndMs)})`;
+  }
+  const dayStart = hostTimeToMs(date, 0);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  const fmtStart = (ms: number) => (ms <= dayStart ? '00:00' : formatInZone(ms, HOST_TIME_ZONE).slice(11));
+  const fmtEnd = (ms: number) => {
+    const ceilMs = Math.min(dayEnd, Math.ceil(ms / MINUTE_MS) * MINUTE_MS);
+    return ceilMs >= dayEnd ? '24:00' : formatInZone(ceilMs, HOST_TIME_ZONE).slice(11);
+  };
+  const entries = buildDayTimeline(date, mergedBusy, rawEvents);
+  const lines = entries.slice(0, maxLines).map((e) => {
+    if (e.kind === 'free') {
+      return `🟢 ${fmtStart(e.start)}–${fmtEnd(e.end)} · Free (${formatBusyDuration(e.start, e.end)})`;
+    }
+    if (e.start <= dayStart && e.end >= dayEnd) {
+      return `🔴 All day · ${e.label}`;
+    }
+    return `🔴 ${fmtStart(e.start)}–${fmtEnd(e.end)} · ${e.label} (${formatBusyDuration(e.start, e.end)})`;
+  });
+  const extra = entries.length - lines.length;
+  if (extra > 0) lines.push(`… (+${extra} more)`);
+  return lines.join('\n');
+}
+
+function msToHostMinute(date: string, ms: number, mode: 'ceil' | 'floor'): number {
+  const dayStart = hostTimeToMs(date, 0);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  if (ms <= dayStart) return 0;
+  if (ms >= dayEnd) return 24 * 60;
+  const rounded = (mode === 'ceil' ? Math.ceil(ms / MINUTE_MS) : Math.floor(ms / MINUTE_MS)) * MINUTE_MS;
+  if (rounded >= dayEnd) return 24 * 60;
+  if (rounded <= dayStart) return 0;
+  const hhmm = formatInZone(rounded, HOST_TIME_ZONE).slice(11);
+  return Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+}
+
+/**
+ * Computes up to `maxGaps` future open-hour free gaps (`>= START_STEP_MIN` wide, excluding an already-full open
+ * day) for 1-tap `⛔ Block HH:MM–HH:MM` shortcuts in Step 2.
+ */
+export function computeBlockableFreeGaps(
+  date: string,
+  mergedBusy: readonly BusyInterval[],
+  nowMs: number,
+  maxGaps = 3,
+): BlockableFreeGap[] {
+  if (mergedBusy.length === 0) return [];
+  const openStartMs = hostTimeToMs(date, OPEN_START_MIN);
+  const openEndMs = hostTimeToMs(date, OPEN_END_MIN);
+  const free = subtractIntervals([{ start: openStartMs, end: openEndMs }], mergedBusy);
+  const out: BlockableFreeGap[] = [];
+  for (const g of free) {
+    if (g.end <= nowMs) continue;
+    let startMin = msToHostMinute(date, g.start, 'ceil');
+    if (hostTimeToMs(date, startMin) <= nowMs) {
+      let nextTick = Math.ceil(startMin / START_STEP_MIN) * START_STEP_MIN;
+      while (nextTick < OPEN_END_MIN && hostTimeToMs(date, nextTick) <= nowMs) {
+        nextTick += START_STEP_MIN;
+      }
+      startMin = nextTick;
+    }
+    const endMin = msToHostMinute(date, g.end, 'floor');
+    if (endMin - startMin < START_STEP_MIN) continue;
+    if (startMin === OPEN_START_MIN && endMin === OPEN_END_MIN) continue;
+    const start = hostTimeToMs(date, startMin);
+    const end = hostTimeToMs(date, endMin);
+    if (end <= nowMs || end <= start) continue;
+    out.push({ start, end, startMin, endMin });
+    if (out.length >= maxGaps) break;
+  }
+  return out;
 }

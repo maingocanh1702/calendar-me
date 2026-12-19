@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fakeBusy from '../dev/fake-busy.json';
 import type { Env } from '../src/worker/lib/env';
 import type { GoogleBooking } from '../src/worker/lib/google';
+import { hostTimeToMs } from '../src/worker/lib/time';
 
 type Google = typeof import('../src/worker/lib/google');
 type Fake = typeof import('../src/worker/lib/google.fake');
@@ -920,6 +921,74 @@ describe('createBusyEvent, deleteBusyEvent & getEventPresence', () => {
     for (const bad of ['', '.', '..']) {
       await expect(g.getEventPresence(ENV, bad)).rejects.toThrow(/dot-segment/);
     }
+  });
+
+  it('G5 listDayBusyEvents lists opaque events across calendars, filters transparent/cancelled/declined, and fails open per calendar', async () => {
+    const day = '2027-01-12';
+    const dayStart = hostTimeToMs(day, 0);
+    const dayEnd = hostTimeToMs(day, 24 * 60);
+    const s1 = hostTimeToMs(day, 8 * 60 + 30);
+    const e1 = hostTimeToMs(day, 10 * 60);
+    script.push(
+      token(),
+      ok({
+        items: [
+          {
+            summary: '  Weekly\tsync\n ',
+            status: 'confirmed',
+            start: { dateTime: new Date(s1).toISOString() },
+            end: { dateTime: new Date(e1).toISOString() },
+          },
+          {
+            summary: 'Free reminder',
+            status: 'confirmed',
+            transparency: 'transparent',
+            start: { dateTime: new Date(hostTimeToMs(day, 10 * 60)).toISOString() },
+            end: { dateTime: new Date(hostTimeToMs(day, 11 * 60)).toISOString() },
+          },
+          {
+            summary: 'Declined invite',
+            status: 'confirmed',
+            start: { dateTime: new Date(hostTimeToMs(day, 11 * 60)).toISOString() },
+            end: { dateTime: new Date(hostTimeToMs(day, 12 * 60)).toISOString() },
+            attendees: [{ self: true, responseStatus: 'declined' }],
+          },
+          {
+            summary: 'Cancelled meeting',
+            status: 'cancelled',
+            start: { dateTime: new Date(hostTimeToMs(day, 12 * 60)).toISOString() },
+            end: { dateTime: new Date(hostTimeToMs(day, 13 * 60)).toISOString() },
+          },
+          {
+            summary: 'Offsite',
+            status: 'confirmed',
+            start: { date: day },
+            end: { date: '2027-01-13' },
+          },
+          {
+            summary: '',
+            status: 'confirmed',
+            start: { dateTime: new Date(hostTimeToMs(day, 15 * 60)).toISOString() },
+            end: { dateTime: new Date(hostTimeToMs(day, 16 * 60)).toISOString() },
+          },
+          {
+            status: 'confirmed',
+            start: { dateTime: new Date(hostTimeToMs(day, 16 * 60)).toISOString() },
+            end: { dateTime: new Date(hostTimeToMs(day, 16 * 60 + 30)).toISOString() },
+          },
+        ],
+      }),
+      status(403),
+    );
+    const events = await g.listDayBusyEvents(TWO_CALENDARS, dayStart, dayEnd);
+    expect(events).toEqual([
+      { start: s1, end: e1, summary: 'Weekly sync' },
+      { start: dayStart, end: dayEnd, summary: 'Offsite' },
+    ]);
+    expect(calls[1].method).toBe('GET');
+    expect(calls[1].url).toContain('/calendars/primary/events?');
+    expect(calls[1].url).toContain('singleEvents=true');
+    expect(calls[2].url).toContain('/calendars/work%40example.com/events?');
   });
 });
 

@@ -6,7 +6,8 @@ import { findCallType, HOST, HOST_TIME_ZONE } from '../../data/meet';
 import { isDev, type Env } from './env';
 import { buildAttendees, buildEventDescription, type GoogleBooking, type ManageUrls } from './google-event';
 import * as fake from './google.fake';
-import { sha256Hex } from './security';
+import { clean, sha256Hex } from './security';
+import { hostTimeToMs, isRealDate } from './time';
 
 export { buildAttendees, buildEventDescription, parseExtraGuests, type GoogleBooking, type ManageUrls } from './google-event';
 
@@ -404,8 +405,96 @@ export async function getEventPresence(env: Env, eventId: string): Promise<Event
   throw new GoogleError('events.get presence returned unexpected event status');
 }
 
+/** One opaque (busy) calendar event overlapping a host day, for private owner Telegram display only. */
+export interface CalendarBusyEvent {
+  start: number;
+  end: number;
+  summary: string;
+}
+
+/**
+ * Best-effort lists opaque (busy) events overlapping `[fromMs, toMs)` across `GOOGLE_CALENDAR_IDS` for
+ * private owner-only display in Telegram `/busy`. Each calendar fails open individually so a
+ * secondary calendar sharing free/busy only never breaks titles from `primary` or other calendars.
+ */
+export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number): Promise<CalendarBusyEvent[]> {
+  const ids = env.GOOGLE_CALENDAR_IDS.split(',')
+    .map((id) => id.trim())
+    .filter((id) => Boolean(id) && id !== '.' && id !== '..');
+  if (!ids.length) return [];
+  // Warm access token once before parallel per-calendar requests so cold isolates never duplicate OAuth refreshes.
+  try {
+    await getAccessToken(env);
+  } catch {
+    return [];
+  }
+  const params = new URLSearchParams({
+    singleEvents: 'true',
+    orderBy: 'startTime',
+    timeMin: new Date(fromMs).toISOString(),
+    timeMax: new Date(toMs).toISOString(),
+    maxResults: '50',
+    fields: 'items(summary,start,end,status,transparency,attendees(self,responseStatus))',
+  });
+  const perCalendar = await Promise.all(
+    ids.map(async (id): Promise<CalendarBusyEvent[]> => {
+      try {
+        const res = await calendar(env, 'GET', `/calendars/${encodeURIComponent(id)}/events?${params.toString()}`);
+        if (!res.ok) return [];
+        const data = (await res.json().catch(() => null)) as {
+          items?: Array<{
+            summary?: unknown;
+            status?: unknown;
+            transparency?: unknown;
+            start?: { dateTime?: unknown; date?: unknown };
+            end?: { dateTime?: unknown; date?: unknown };
+            attendees?: Array<{ self?: unknown; responseStatus?: unknown }>;
+          }>;
+        } | null;
+        if (!Array.isArray(data?.items)) return [];
+        const events: CalendarBusyEvent[] = [];
+        for (const item of data.items) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.status === 'cancelled') continue;
+          if (item.transparency === 'transparent') continue;
+          if (
+            Array.isArray(item.attendees) &&
+            item.attendees.some((a) => a?.self === true && a?.responseStatus === 'declined')
+          ) {
+            continue;
+          }
+          let start = NaN;
+          let end = NaN;
+          if (typeof item.start?.dateTime === 'string' && typeof item.end?.dateTime === 'string') {
+            start = Date.parse(item.start.dateTime);
+            end = Date.parse(item.end.dateTime);
+          } else if (
+            typeof item.start?.date === 'string' &&
+            typeof item.end?.date === 'string' &&
+            isRealDate(item.start.date) &&
+            isRealDate(item.end.date)
+          ) {
+            start = hostTimeToMs(item.start.date, 0);
+            end = hostTimeToMs(item.end.date, 0);
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+          if (start >= toMs || end <= fromMs) continue;
+          const summary = typeof item.summary === 'string' ? clean(item.summary).replace(/\s+/g, ' ').trim() : '';
+          if (!summary) continue;
+          events.push({ start, end, summary });
+        }
+        return events;
+      } catch {
+        return [];
+      }
+    }),
+  );
+  return perCalendar.flat();
+}
+
 const real = {
   getBusy,
+  listDayBusyEvents,
   createEvent,
   updateEventTime,
   deleteEvent,

@@ -1379,8 +1379,8 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
       return t.say(outcome === 'failed' ? 'Couldn’t refresh status bar' : 'Status bar refreshed');
     }
     case 'link': {
-      // Always send a fresh picker message so each link creation has its own link_picker_uses key.
-      await t.tg.sendLinkMenu(t.env, pressed);
+      // Always send a fresh clean picker message (no Hub quote) so each link creation has its own link_picker_uses key.
+      await t.tg.sendLinkMenu(t.env);
       return t.say();
     }
     case 'slots': {
@@ -2555,24 +2555,38 @@ async function removeBusyBlock(t: Turn, publicId: string, pressed: number, fromL
 }
 
 const BUSY_PICKER_FREEBUSY_TIMEOUT_MS = 4_000;
+const BUSY_PICKER_EVENTS_TIMEOUT_MS = 3_000;
 
-async function loadDayCalendarBusy(t: Turn, date: string): Promise<DayCalendarBusy> {
+async function loadDayCalendarBusy(t: Turn, date: string, includeTitles = true): Promise<DayCalendarBusy> {
   const bounds = hostDayBounds(date);
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const google = googleFor(t.env, t.request);
+  let fbTimer: ReturnType<typeof setTimeout> | undefined;
+  let evTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const fetchP = googleFor(t.env, t.request).getBusy(t.env, bounds.start, bounds.end);
-    // Attach no-op handler so if the timeout wins first, a late rejection never becomes an unhandledRejection.
-    fetchP.catch(() => {});
-    const timeoutP = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new GoogleError('freeBusy timed out')), BUSY_PICKER_FREEBUSY_TIMEOUT_MS);
+    const fbP = google.getBusy(t.env, bounds.start, bounds.end);
+    fbP.catch(() => {});
+    const fbTimeoutP = new Promise<never>((_, reject) => {
+      fbTimer = setTimeout(() => reject(new GoogleError('freeBusy timed out')), BUSY_PICKER_FREEBUSY_TIMEOUT_MS);
     });
-    const raw = await Promise.race([fetchP, timeoutP]);
-    return { intervals: clipAndMergeDayBusy(date, raw) };
+    const fbRaceP = Promise.race([fbP, fbTimeoutP]);
+
+    if (!includeTitles) {
+      const raw = await fbRaceP;
+      return { intervals: clipAndMergeDayBusy(date, raw) };
+    }
+
+    const evP = google.listDayBusyEvents(t.env, bounds.start, bounds.end).catch(() => []);
+    const evTimeoutP = new Promise<Array<{ start: number; end: number; summary: string }>>((resolve) => {
+      evTimer = setTimeout(() => resolve([]), BUSY_PICKER_EVENTS_TIMEOUT_MS);
+    });
+    const [raw, events] = await Promise.all([fbRaceP, Promise.race([evP, evTimeoutP])]);
+    return { intervals: clipAndMergeDayBusy(date, raw), events };
   } catch (error) {
     console.error(`telegram busy: freeBusy failed (${errorName(error)})`);
     return { intervals: [], unavailable: true };
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (fbTimer !== undefined) clearTimeout(fbTimer);
+    if (evTimer !== undefined) clearTimeout(evTimer);
   }
 }
 
@@ -2615,7 +2629,7 @@ async function renderBusyReview(
   const occDate = hostDate(draft.start_utc);
   const [{ overlaps, failed }, calBusy] = await Promise.all([
     checkOverlappingBookings(t.env.DB, draft, nowMs),
-    loadDayCalendarBusy(t, occDate),
+    loadDayCalendarBusy(t, occDate, false),
   ]);
   const latest = await busyDraftByMessage(t.env.DB, messageId);
   if (!latest || latest.op_id !== draft.op_id || latest.step !== 'review' || latest.revision !== draft.revision) {

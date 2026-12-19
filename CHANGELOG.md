@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.3.3] - 2026-12-19
+
+### Added & Changed
+
+- **Visual `/busy` Day Timeline with Calendar Event Titles, 3-Column `⛔`/`🟢` Grid & 1-Tap Free-Gap Shortcuts:**
+  - **Chronological Day Timeline (`🔴 Busy / 🟢 Free`):** Steps 2 & 3 of `/busy` fetch Google Calendar `freeBusy` (4 s fail-open) and opaque event titles (`events.list`, independent 3 s fail-open with per-calendar fault isolation, reusing the existing `calendar.events` OAuth scope) in parallel, rendering a grouped card showing each busy event's title & duration (`🔴 08:30–10:00 · Weekly sync (1h 30m)`) interleaved with remaining free gaps (`🟢 12:00–13:30 · Free (1h 30m)`). Transparent ("Free"), cancelled, and self-declined invites are skipped; freeBusy-only calendars fall back cleanly to `Busy`; long titles truncate safely on Unicode code points without splitting emoji surrogate pairs.
+  - **High-Contrast 3-Column Start Grid & 1-Tap Free-Gap Blocking:** Replaces low-contrast `·HH:MM` markers with 3-column `⛔ HH:MM` (busy) / `🟢 HH:MM` (free) buttons (7–8 chars ≤ 11-char mobile width guard) and adds up to 3 one-tap `⛔ Block HH:MM–HH:MM (dur)` free-gap buttons jumping straight to Step 4 Review.
+  - **Clean Link Bubbles:** Removes the redundant Hub reply quote (`reply_parameters`) when opening the link picker from the Control Hub.
+  - Added `G5` (`listDayBusyEvents`) and `BR32` (timeline, emoji-safe truncation & mid-day free-gap rounding), expanding the suite to **39 test files / 1,325 tests**.
+
 ## [v2.3.2] - 2026-12-19
 
 ### Added

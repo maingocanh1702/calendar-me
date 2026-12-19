@@ -1016,5 +1016,8 @@ describe('Package C: Interactive /hours /slots /troubleshoot Pickers, Repeat-Gue
       await hook(msg(cmd));
       expect(bot()[0], `${cmd} should not include reply_parameters`).not.toHaveProperty('reply_parameters');
     }
+    calls = [];
+    await hook(press('hub:link', { msgId: 600, replyMarkup: HUB_MARKUP }));
+    expect(bot()[0], 'hub:link should not include reply_parameters').not.toHaveProperty('reply_parameters');
   });
 });
