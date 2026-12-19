@@ -254,12 +254,12 @@ describe('O1 Control Hub (/start, /status) & unknown slash commands', () => {
     expect(allCallbacks(kbOf(first))).toEqual([
       'hub:up',
       'b:d:0',
-      'hub:sync',
       'hub:notice',
       'hub:cap',
-      'hub:pause',
       'hub:link',
       'hub:slots',
+      'hub:pause',
+      'hub:sync',
       'hub:more',
     ]);
     expect(calls[0].body).not.toContain('parse_mode');
@@ -410,27 +410,27 @@ describe('O2 /upcoming ordering, empty state, truncation & actions', () => {
     const kb = kbOf(bot()[0]);
     expect(kb).toEqual([
       [
-        { text: 'Approve #1', callback_data: 'a:p-urgent:r0' },
-        { text: 'Decline #1', callback_data: 'd:p-urgent:r0' },
-        { text: 'Info #1', callback_data: 'uv:p-urgent:0' },
+        { text: '✅ #1', callback_data: 'a:p-urgent:r0' },
+        { text: '❌ #1', callback_data: 'd:p-urgent:r0' },
+        { text: 'ℹ️ Info #1', callback_data: 'uv:p-urgent:0' },
       ],
       [
-        { text: 'Approve #2', callback_data: 'a:p-later:r0' },
-        { text: 'Decline #2', callback_data: 'd:p-later:r0' },
-        { text: 'Info #2', callback_data: 'uv:p-later:0' },
+        { text: '✅ #2', callback_data: 'a:p-later:r0' },
+        { text: '❌ #2', callback_data: 'd:p-later:r0' },
+        { text: 'ℹ️ Info #2', callback_data: 'uv:p-later:0' },
       ],
       [
-        { text: 'Meet #1', url: 'https://meet.google.com/xyz-uvwx-yz1' },
-        { text: 'Info #1', callback_data: 'uv:c-soon:0' },
-        { text: 'Cancel #1', callback_data: 'hc:c-soon:r0' },
+        { text: '🎥 Meet #1', url: 'https://meet.google.com/xyz-uvwx-yz1' },
+        { text: 'ℹ️ Info #1', callback_data: 'uv:c-soon:0' },
+        { text: '🚫 #1', callback_data: 'hc:c-soon:r0' },
       ],
       [
-        { text: 'Info #2', callback_data: 'uv:c-late:0' },
-        { text: 'Cancel #2', callback_data: 'hc:c-late:r0' },
+        { text: 'ℹ️ Info #2', callback_data: 'uv:c-late:0' },
+        { text: '🚫 Cancel #2', callback_data: 'hc:c-late:r0' },
       ],
       [
-        { text: 'Refresh', callback_data: 'hub:up' },
-        { text: 'Sync', callback_data: 'hub:sync' },
+        { text: '🔄 Refresh', callback_data: 'hub:up' },
+        { text: '🔄 Sync', callback_data: 'hub:sync' },
         { text: '← Hub', callback_data: 'hub:home' },
       ],
     ]);

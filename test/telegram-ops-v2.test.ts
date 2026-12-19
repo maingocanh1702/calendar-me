@@ -267,7 +267,7 @@ async function seedBusyBlock(overrides: Json = {}) {
 }
 
 describe('Package A: Tabbed Hub, Booking Detail View, On-Demand Sync & ScopeChat', () => {
-  it('V2-1 /status shows quick counters + 3x3 Hub; More and sub-tabs edit in place with <- Hub navigation', async () => {
+  it('V2-1 /status shows grouped dashboard, live Hub badges & 2-col Hub; More and sub-tabs edit in place with <- More / <- Hub navigation', async () => {
     await seedBooking({ public_id: 'p-1', status: 'pending', gcal_event_id: null, meet_url: null });
     await seedBooking({ public_id: 'c-1', status: 'confirmed' });
     await seedBusyBlock({ public_id: 'b-1' });
@@ -275,18 +275,25 @@ describe('Package A: Tabbed Hub, Booking Detail View, On-Demand Sync & ScopeChat
     await hook(msg('/status'));
     const hubMsg = bot()[0];
     expect(hubMsg.method).toBe('sendMessage');
+    expect(hubMsg).not.toHaveProperty('reply_parameters');
     expect(String(hubMsg.text)).toContain('🟢 Booking status: Open');
+    expect(String(hubMsg.text)).toContain('📅 Schedule');
     expect(String(hubMsg.text)).toContain('Upcoming: 1 pending · 1 confirmed');
+    expect(String(hubMsg.text)).toContain('Next call:');
     expect(String(hubMsg.text)).toContain('Deep focus work');
+    expect(String(hubMsg.text)).toContain('⚙️ Settings');
+    expect(kbOf(hubMsg)[0][0].text).toBe('📅 Upcoming · 1⏳');
+    expect(kbOf(hubMsg)[1][0].text).toBe('⏱ Notice · 24h');
+    expect(kbOf(hubMsg)[1][1].text).toBe('📊 Cap · 3/d');
     expect(allCallbacks(kbOf(hubMsg))).toEqual([
       'hub:up',
       'b:d:0',
-      'hub:sync',
       'hub:notice',
       'hub:cap',
-      'hub:pause',
       'hub:link',
       'hub:slots',
+      'hub:pause',
+      'hub:sync',
       'hub:more',
     ]);
 
@@ -295,7 +302,7 @@ describe('Package A: Tabbed Hub, Booking Detail View, On-Demand Sync & ScopeChat
     calls = [];
     await hook(press('hub:more', { msgId: 600, text: hubText }));
     expect(bot()[0].method).toBe('editMessageText');
-    expect(String(bot()[0].text)).toContain('More controls & settings');
+    expect(String(bot()[0].text)).toContain('⚙️ More tools & settings');
     expect(allCallbacks(kbOf(bot()[0]))).toEqual(
       expect.arrayContaining([
         'hub:busylist',
@@ -443,7 +450,7 @@ describe('Package A: Tabbed Hub, Booking Detail View, On-Demand Sync & ScopeChat
     const confDetailText = String(bot()[0].text);
     expect(confDetailText).toContain('Confirmed call · Quick chat, 30 min');
     expect(confDetailText).toContain('Hiring chat for senior systems engineer role');
-    expect(kbOf(bot()[0])[0][0]).toEqual({ text: 'Join Google Meet', url: 'https://meet.google.com/lan-meet-url' });
+    expect(kbOf(bot()[0])[0][0]).toEqual({ text: '🎥 Join Meet', url: 'https://meet.google.com/lan-meet-url' });
     expect(allCallbacks(kbOf(bot()[0]))).toContain(`hc:${confirmed.public_id}:r0`);
 
     // Non-existent booking id returns toast
@@ -941,6 +948,49 @@ describe('Package C: Interactive /hours /slots /troubleshoot Pickers, Repeat-Gue
     for (const c of bot()) {
       expect(c).not.toHaveProperty('parse_mode');
       expect(c).not.toHaveProperty('entities');
+    }
+  });
+
+  it('V2-17 mobile zero-truncation guard: all Hub/More/Pinned/Picker keyboards fit cleanly on iPhone widths and standalone menus omit reply quotes', async () => {
+    const sampleBooking = await seedBooking({ public_id: 'mob-1' });
+    const keyboards: Array<[string, InlineBtn[][]]> = [
+      ['hub-open', statusHubKeyboard(false, { noticeHours: 24, dailyCap: 3, pendingCount: 2, confirmedCount: 4 }).inline_keyboard],
+      ['hub-paused', statusHubKeyboard(true, { noticeHours: 1, dailyCap: 6, pendingCount: 0, confirmedCount: 1 }).inline_keyboard],
+      [
+        'more',
+        hubMoreMenuMessage({
+          paused: false,
+          pauseUntilUtc: null,
+          quiet: { enabled: true, startMin: 23 * 60, endMin: 7 * 60 + 30 },
+          digestEnabled: true,
+          digestHour: 8,
+          pinnedActive: true,
+        }).reply_markup.inline_keyboard,
+      ],
+      ['pinned', pinnedStatusKeyboard().inline_keyboard],
+      ['quiet', quietHoursMenuMessage({ enabled: true, startMin: 23 * 60, endMin: 7 * 60 + 30 }, true).reply_markup.inline_keyboard],
+      ['timed-pause', timedPauseMenuMessage(true, NOW + 24 * HOUR, 'Away', true).reply_markup.inline_keyboard],
+      ['hours-dates', hoursDatePickerMessage(day(0), true).reply_markup.inline_keyboard],
+      ['hours-presets', hoursPresetPickerMessage(day(2)).reply_markup.inline_keyboard],
+      ['slots', slotsKeyboard(30, 7, true).inline_keyboard],
+      ['ts-dates', troubleshootDatePickerMessage(day(0)).reply_markup.inline_keyboard],
+      ['ts-result', troubleshootResultKeyboard(day(2), 30).inline_keyboard],
+      ['detail', upcomingDetailMessage(sampleBooking, 0, NOW).reply_markup.inline_keyboard],
+    ];
+    for (const [name, kb] of keyboards) {
+      for (const row of kb) {
+        const limit = row.length === 1 ? 34 : row.length === 2 ? 18 : row.length === 3 ? 11 : 6;
+        for (const btn of row) {
+          expect(btn.text.length, `${name} button "${btn.text}" (${btn.text.length} chars) exceeds ${row.length}-col mobile limit ${limit}`).toBeLessThanOrEqual(limit);
+        }
+      }
+    }
+
+    // Standalone dashboard/menu commands omit noisy reply_parameters quote boxes
+    for (const cmd of ['/start', '/status', '/upcoming', '/stats', '/health', '/quiet', '/hours', '/off', '/clear', '/slots', '/link']) {
+      calls = [];
+      await hook(msg(cmd));
+      expect(bot()[0], `${cmd} should not include reply_parameters`).not.toHaveProperty('reply_parameters');
     }
   });
 });

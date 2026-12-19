@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.3.1] - 2026-12-19
+
+### Changed
+
+- **Telegram Mobile UX Polish:**
+  - Replaced cramped 3- and 4-column inline keyboards across the Control Hub, `More tools & settings`, Pinned Live Status Bar (2×2), Quiet Hours presets, and date pickers (`Today · 19 Dec`, `Tmr · 20 Dec`) with strictly **2-column mobile grids** featuring emoji anchors and live state badges (`📅 Upcoming · N⏳`, `⏱ Notice · 1h`, `📊 Cap · 3/d`, `☀️ Digest · 08:00`, `🌙 Quiet · Off`, full-width `⚙️ More tools & settings ▾`), eliminating iOS button middle-truncation.
+  - Restructured `/status` into a scannable grouped dashboard card (`📅 Schedule` with next confirmed call preview + `⚙️ Settings` showing Notice, Daily cap, Digest, and Quiet Hours) and removed redundant `reply_parameters` quote headers on standalone dashboard/menu commands.
+  - Added 2-level `[ ← More ] [ ← Hub ]` navigation on `More` sub-screens and an automated mobile zero-truncation width guard test (`V2-17` in `test/telegram-ops-v2.test.ts`, bringing the suite to **39 test files / 1,315 tests**).
+
 ## [v2.3.0] - 2026-12-19
 
 ### Added

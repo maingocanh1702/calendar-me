@@ -170,6 +170,7 @@ import {
   HOURS_PRESETS,
   hoursDatePickerMessage,
   hoursPresetPickerMessage,
+  HUB_DIVIDER,
   hubMoreMenuMessage,
   noticeMenuMessage,
   offPickerMessage,
@@ -183,6 +184,7 @@ import {
   upcomingDetailMessage,
   type MorningAgendaData,
   type OverlapBooking,
+  type StatusHubBadges,
   type Telegram,
 } from '../lib/telegram';
 import { DAY_MS, formatInZone, hostTimeToMs, isRealDate, MINUTE_MS, zoneGmtLabel } from '../lib/time';
@@ -561,13 +563,17 @@ const isRequestCardMessage = (text: string) =>
 const isReminderMessage = (text: string) => text.startsWith('Reminder:');
 const isStatusMessage = (text: string) =>
   text.startsWith('Booking status:') || text.startsWith('🟢 Booking status:') || text.startsWith('⏸ Booking status:');
-const isHealthMessage = (text: string) => text.startsWith('System health');
+const isHealthMessage = (text: string) =>
+  text.startsWith('System health') || text.startsWith('🩺 System health');
+const isMoreMessage = (text: string) =>
+  text.startsWith('More controls') || text.startsWith('⚙️ More tools');
 const isHubEditableMessage = (text: string) =>
   isStatusMessage(text) ||
-  text.startsWith('More controls') ||
+  isMoreMessage(text) ||
   isUpcomingMessage(text) ||
   isUpcomingDetailMessage(text) ||
   text.startsWith('Booking stats') ||
+  text.startsWith('📈 Booking stats') ||
   isHealthMessage(text) ||
   text.startsWith('Quiet hours:') ||
   text.startsWith('Timed pause') ||
@@ -579,6 +585,7 @@ const isHubEditableMessage = (text: string) =>
   text.startsWith('Daily cap is now') ||
   text.startsWith('Morning digest:') ||
   text.startsWith('Pick a day to mark off') ||
+  text.startsWith('🏖 Pick a day to mark off') ||
   text.startsWith('Date overrides') ||
   text.startsWith('No date overrides') ||
   text.startsWith('Active invite links') ||
@@ -1221,12 +1228,12 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
   switch (action) {
     case 'home': {
       const status = await buildStatusPayload(t);
-      await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+      await t.tg.editStatusHub(t.env, pressed, status.text, status.paused, status.badges);
       return t.say();
     }
     case 'open': {
       const status = await buildStatusPayload(t);
-      await t.tg.sendStatusHub(t.env, status.text, status.paused);
+      await t.tg.sendStatusHub(t.env, status.text, status.paused, undefined, status.badges);
       return t.say();
     }
     case 'more': {
@@ -1243,7 +1250,7 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
         await t.tg.editMarkup(t.env, pressed, health.text, health.reply_markup);
       } else if (isStatusMessage(pressedText)) {
         const status = await buildStatusPayload(t);
-        await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+        await t.tg.editStatusHub(t.env, pressed, status.text, status.paused, status.badges);
       }
       return t.say(formatSyncSummary(rec, false));
     }
@@ -1273,7 +1280,7 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
       if (!alreadyPaused) await setBookingsPaused(t.env.DB, true, '', nowMs, null);
       if (isStatusMessage(pressedText)) {
         const status = await buildStatusPayload(t);
-        await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+        await t.tg.editStatusHub(t.env, pressed, status.text, status.paused, status.badges);
       } else if (!alreadyPaused) {
         await t.tg.sendPausedNotice(t.env, '', pressed);
       }
@@ -1330,7 +1337,15 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
       if (!listRes.ok) return t.say(BUSY_LOAD_ERROR);
       const msg = busyListMessage(listRes.blocks, listRes.unresolved, 0, 0);
       const kb = inPlace
-        ? { inline_keyboard: [...msg.reply_markup.inline_keyboard, [{ text: '← Hub', callback_data: 'hub:home' }]] }
+        ? {
+            inline_keyboard: [
+              ...msg.reply_markup.inline_keyboard,
+              [
+                { text: '← More', callback_data: 'hub:more' },
+                { text: '← Hub', callback_data: 'hub:home' },
+              ],
+            ],
+          }
         : msg.reply_markup;
       await renderHubScreen(t, pressed, inPlace, { text: msg.text, reply_markup: kb });
       return t.say();
@@ -1348,7 +1363,7 @@ async function onHubButton(t: Turn, action: string, pressed: number, pressedText
     case 'pin': {
       const outcome = await createOrRefreshPinnedStatusBar(t.env, t.tg, nowMs, { forceCreate: true });
       if (outcome === 'failed') return t.say('Couldn’t pin status bar, try again.');
-      if (pressedText.startsWith('More controls')) {
+      if (isMoreMessage(pressedText)) {
         const more = await buildMoreScreen(t, Date.now());
         await t.tg.editMarkup(t.env, pressed, more.text, more.reply_markup);
       }
@@ -1439,7 +1454,7 @@ async function onTimedPauseButton(t: Turn, code: '1d' | '3d' | '7d' | '0', press
   const existing = await getHostSettings(t.env.DB, nowMs);
   await setBookingsPaused(t.env.DB, true, existing.pauseMessage, nowMs, untilUtc);
   const status = await buildStatusPayload(t);
-  await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+  await t.tg.editStatusHub(t.env, pressed, status.text, status.paused, status.badges);
   await refreshPinnedStatusBar(t.env, t.tg, Date.now());
   return t.say(toast);
 }
@@ -1472,7 +1487,14 @@ async function onHoursPickButton(t: Turn, data: string, pressed: number) {
       t.env,
       pressed,
       `Set custom hours for ${formatHostDayLabel(date)} (${date}): ${formatWindowsList(preset.windows)} ${HOST_TIME_ZONE_LABEL}.`,
-      { inline_keyboard: [[{ text: '← Hub', callback_data: 'hub:home' }]] },
+      {
+        inline_keyboard: [
+          [
+            { text: '← More', callback_data: 'hub:more' },
+            { text: '← Hub', callback_data: 'hub:home' },
+          ],
+        ],
+      },
     );
     return t.say('Custom hours saved');
   }
@@ -1524,7 +1546,14 @@ async function onOffPickButton(t: Turn, date: string, pressed: number, withHubBa
   await setDateOff(t.env.DB, date, nowMs);
   const text = `Marked ${formatHostDayLabel(date)} (${date}) as off. Existing bookings are unchanged.`;
   if (withHubBack) {
-    await t.tg.editMarkup(t.env, pressed, text, { inline_keyboard: [[{ text: '← Hub', callback_data: 'hub:home' }]] });
+    await t.tg.editMarkup(t.env, pressed, text, {
+      inline_keyboard: [
+        [
+          { text: '← More', callback_data: 'hub:more' },
+          { text: '← Hub', callback_data: 'hub:home' },
+        ],
+      ],
+    });
   } else {
     await t.tg.editPlainClosed(t.env, pressed, text);
   }
@@ -3249,7 +3278,7 @@ async function onResumeButton(t: Turn, pressed: number, pressedText = '') {
   if (!alreadyOpen) await setBookingsPaused(t.env.DB, false, '', Date.now(), null);
   if (isStatusMessage(pressedText) || pressedText.startsWith('Timed pause')) {
     const status = await buildStatusPayload(t);
-    await t.tg.editStatusHub(t.env, pressed, status.text, status.paused);
+    await t.tg.editStatusHub(t.env, pressed, status.text, status.paused, status.badges);
   } else {
     await t.tg.editPauseResumed(t.env, pressed);
   }
@@ -3327,32 +3356,33 @@ async function createInviteLinkText(t: Turn, type: InviteCallMinutes, vip: boole
   return formatCreatedInviteLink(created, t.env.SITE_URL);
 }
 
-async function handleLinkCommand(t: Turn, arg: string | undefined, own: number) {
-  if (arg === undefined) return t.tg.sendLinkMenu(t.env, own);
+async function handleLinkCommand(t: Turn, arg: string | undefined) {
+  if (arg === undefined) return t.tg.sendLinkMenu(t.env);
   const parsed = parseLinkArg(arg);
   if (!parsed.ok) return t.say(parsed.message);
   return t.say(await createInviteLinkText(t, parsed.type, parsed.vip));
 }
 
-async function handleLinksCommand(t: Turn, own: number) {
+async function handleLinksCommand(t: Turn) {
   const links = await listActiveInviteLinks(t.env.DB, Date.now(), ACTIVE_LINKS_LIMIT);
   if (links.length === 0) {
     return t.say('No active invite links. Create one with /link <15|30|45|60> [vip].');
   }
-  return t.tg.sendActiveLinks(t.env, links, t.env.SITE_URL, own);
+  return t.tg.sendActiveLinks(t.env, links, t.env.SITE_URL);
 }
 
-async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: boolean }> {
+async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: boolean; badges: StatusHubBadges }> {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
-  const [settings, pauseUntilUtc, digestRes, quiet, overrides, counts, busyRes, busyTotal] = await Promise.all([
+  const [settings, pauseUntilUtc, digestRes, quiet, overrides, counts, nextPage, busyRes, busyTotal] = await Promise.all([
     getHostSettings(t.env.DB, nowMs),
     getPauseUntilUtc(t.env.DB, nowMs),
     readDigestSettings(t.env.DB),
     getQuietHoursSettings(t.env.DB),
     getDateOverrides(t.env.DB, today, horizonEnd),
     upcomingBookingCounts(t.env.DB, nowMs),
+    listUpcomingBookings(t.env.DB, nowMs, 1),
     tryListActiveBusyBlocks(t.env.DB, nowMs, 10),
     tryCountActiveBusyBlocks(t.env.DB, nowMs),
   ]);
@@ -3364,31 +3394,38 @@ async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: bool
       ? `⏸ Booking status: Paused${untilSuffix} — ${settings.pauseMessage}`
       : `⏸ Booking status: Paused${untilSuffix}`
     : '🟢 Booking status: Open';
-  const digestLine = !digestRes.ok
+  const digestPart = !digestRes.ok
     ? 'Digest: unavailable'
     : digestRes.settings.digestEnabled
       ? `Digest: On (${formatDigestHour(digestRes.settings.digestHour)})`
       : 'Digest: Off';
+  const quietPart = quiet.enabled
+    ? `Quiet: ${formatBusyMinutes(quiet.startMin)}–${formatBusyMinutes(quiet.endMin)}`
+    : 'Quiet: Off';
+  const nextCall = nextPage.confirmed[0];
+  const nextCallLine = nextCall
+    ? `• Next call: ${hostSlot(nextCall).day} · ${formatInZone(nextCall.start_utc, HOST_TIME_ZONE).slice(11)} ${HOST_TIME_ZONE_LABEL} — ${nextCall.guest_name}`
+    : null;
   const lines = [
     statusLine,
-    `Notice: ${noticeText(settings.noticeHours)}`,
-    `Daily cap: ${capText(settings.dailyCap)}`,
-    `Upcoming: ${counts.pending} pending · ${counts.confirmed} confirmed`,
-    digestLine,
-    ...(quiet.enabled ? [`Quiet hours: On (${formatBusyMinutes(quiet.startMin)}–${formatBusyMinutes(quiet.endMin)})`] : []),
+    HUB_DIVIDER,
+    '',
+    '📅 Schedule',
+    `• Upcoming: ${counts.pending} pending · ${counts.confirmed} confirmed`,
+    ...(nextCallLine ? [nextCallLine] : []),
   ];
   const entries = Object.entries(overrides).sort(([a], [b]) => a.localeCompare(b));
   let truncated = false;
   if (entries.length === 0) {
-    lines.push('Date overrides (next 30 days): none');
+    lines.push('• Date overrides (next 30 days): none');
   } else {
-    lines.push('Date overrides (next 30 days):');
+    lines.push('• Date overrides (next 30 days):');
     let len = lines.join('\n').length;
     let remaining = entries.length;
     for (const [date, ov] of entries) {
-      const entryLine = `- ${date}: ${ov.mode === 'off' ? 'Off' : formatWindowsList(ov.windows)}`;
-      if (len + entryLine.length + 1 > MAX_TELEGRAM_TEXT - 64) {
-        lines.push(`… (${remaining} more)`);
+      const entryLine = `  - ${date}: ${ov.mode === 'off' ? 'Off' : formatWindowsList(ov.windows)}`;
+      if (len + entryLine.length + 1 > MAX_TELEGRAM_TEXT - 160) {
+        lines.push(`  … (${remaining} more)`);
         truncated = true;
         break;
       }
@@ -3399,52 +3436,67 @@ async function buildStatusPayload(t: Turn): Promise<{ text: string; paused: bool
   }
   if (!truncated) {
     if (!busyRes.ok) {
-      const line = 'Busy blocks: unavailable';
-      if (lines.join('\n').length + line.length + 1 <= MAX_TELEGRAM_TEXT - 32) lines.push(line);
+      const line = '• Busy blocks: unavailable';
+      if (lines.join('\n').length + line.length + 1 <= MAX_TELEGRAM_TEXT - 128) lines.push(line);
     } else {
       const pendingSync = await tryCountUnresolvedBusyBlocks(t.env.DB);
       if (busyRes.blocks.length > 0) {
         const busyBlocks = busyRes.blocks;
         const total = busyTotal ?? busyBlocks.length;
-        const header = 'Busy blocks (upcoming):';
+        const header = '• Busy blocks (upcoming):';
         let len = lines.join('\n').length;
-        if (len + header.length + 1 <= MAX_TELEGRAM_TEXT - 64) {
+        if (len + header.length + 1 <= MAX_TELEGRAM_TEXT - 160) {
           lines.push(header);
           len += header.length + 1;
           let remaining = total;
           for (const b of busyBlocks) {
-            const entryLine = `- ${formatBusySummaryLine(b)}`;
-            if (len + entryLine.length + 1 > MAX_TELEGRAM_TEXT - 32) {
-              lines.push(`… (${remaining} more)`);
+            const entryLine = `  - ${formatBusySummaryLine(b)}`;
+            if (len + entryLine.length + 1 > MAX_TELEGRAM_TEXT - 128) {
+              lines.push(`  … (${remaining} more)`);
               break;
             }
             lines.push(entryLine);
             len += entryLine.length + 1;
             remaining -= 1;
           }
-          if (remaining > 0 && !lines[lines.length - 1].startsWith('…')) {
-            lines.push(`… (${remaining} more)`);
+          if (remaining > 0 && !lines[lines.length - 1].trimStart().startsWith('…')) {
+            lines.push(`  … (${remaining} more)`);
           }
         }
       }
       if (pendingSync > 0) {
-        const syncLine = `Pending Google sync: ${pendingSync} (send /busy list to Retry or Cancel)`;
-        if (lines.join('\n').length + syncLine.length + 1 <= MAX_TELEGRAM_TEXT - 16) lines.push(syncLine);
+        const syncLine = `• Pending Google sync: ${pendingSync} (send /busy list to Retry or Cancel)`;
+        if (lines.join('\n').length + syncLine.length + 1 <= MAX_TELEGRAM_TEXT - 112) lines.push(syncLine);
       }
     }
   }
-  return { text: lines.join('\n'), paused: settings.paused };
+  lines.push(
+    '',
+    '⚙️ Settings',
+    `• Notice: ${noticeText(settings.noticeHours)} · Daily cap: ${capText(settings.dailyCap)}`,
+    `• ${digestPart} · ${quietPart}`,
+  );
+  return {
+    text: lines.join('\n'),
+    paused: settings.paused,
+    badges: {
+      noticeHours: settings.noticeHours,
+      dailyCap: settings.dailyCap,
+      pendingCount: counts.pending,
+      confirmedCount: counts.confirmed,
+    },
+  };
 }
 
-async function handleStatusCommand(t: Turn, own: number) {
-  const { text, paused } = await buildStatusPayload(t);
-  return t.tg.sendStatusHub(t.env, text, paused, own);
+async function handleStatusCommand(t: Turn) {
+  const { text, paused, badges } = await buildStatusPayload(t);
+  return t.tg.sendStatusHub(t.env, text, paused, undefined, badges);
 }
 
-async function handleUpcomingCommand(t: Turn, own: number) {
+async function handleUpcomingCommand(t: Turn) {
   const nowMs = Date.now();
   const upcoming = await listUpcomingBookingsPage(t.env.DB, nowMs, 0, UPCOMING_PAGE_SIZE);
-  return t.tg.sendUpcomingCalls(t.env, upcoming, nowMs, own);
+  return t.tg.sendUpcomingCalls(t.env, upcoming, nowMs);
 }
 
 async function handleDigestCommand(t: Turn, arg: string | undefined, own: number) {
@@ -3466,7 +3518,7 @@ async function handleDigestCommand(t: Turn, arg: string | undefined, own: number
   if (!read.ok) return t.say(DIGEST_READ_ERROR);
   const current = read.settings;
   if (arg === undefined) {
-    return t.tg.sendDigestMenu(t.env, current.digestEnabled, current.digestHour, own);
+    return t.tg.sendDigestMenu(t.env, current.digestEnabled, current.digestHour);
   }
   const lower = arg.toLowerCase();
   if (lower === 'on') {
@@ -3555,11 +3607,11 @@ async function handleCapCommand(t: Turn, arg: string | undefined, own: number) {
   return t.say(`Daily cap is now ${capText(cap)}. It applies to new bookings.`);
 }
 
-async function handleOffCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleOffCommand(t: Turn, arg: string | undefined) {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
-  if (arg === undefined) return t.tg.sendOffPicker(t.env, today, own);
+  if (arg === undefined) return t.tg.sendOffPicker(t.env, today);
   const date = resolveDateToken(arg, today);
   if (!date) return t.say(`Use /off YYYY-MM-DD (or today/tomorrow), for example /off ${today}.`);
   if (date < today || date > horizonEnd) {
@@ -3569,12 +3621,12 @@ async function handleOffCommand(t: Turn, arg: string | undefined, own: number) {
   return t.say(`Marked ${formatHostDayLabel(date)} (${date}) as off. Existing bookings are unchanged.`);
 }
 
-async function handleHoursCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleHoursCommand(t: Turn, arg: string | undefined) {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   if (arg === undefined) {
     const msg = hoursDatePickerMessage(today, false);
-    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup);
     return;
   }
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
@@ -3586,13 +3638,13 @@ async function handleHoursCommand(t: Turn, arg: string | undefined, own: number)
   );
 }
 
-async function handleClearCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleClearCommand(t: Turn, arg: string | undefined) {
   const nowMs = Date.now();
   const today = hostDate(nowMs);
   const horizonEnd = hostDate(nowMs + HORIZON_MS);
   if (arg === undefined) {
     const overrides = await getDateOverrides(t.env.DB, today, horizonEnd);
-    return t.tg.sendClearMenu(t.env, overrides, own);
+    return t.tg.sendClearMenu(t.env, overrides);
   }
   const date = resolveDateToken(arg, today);
   if (!date) return t.say(`Use /clear YYYY-MM-DD (or today/tomorrow), for example /clear ${today}.`);
@@ -3747,10 +3799,10 @@ async function buildSlotsReport(
   return { ok: true, text: formatSlotsReport(slots, type, days, t.env.SITE_URL), type, days };
 }
 
-async function handleSlotsCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleSlotsCommand(t: Turn, arg: string | undefined) {
   const res = await buildSlotsReport(t, arg);
   if (!res.ok || res.paused) return t.say(res.text);
-  await t.tg.sendMarkup(t.env, res.text, slotsKeyboard(res.type, res.days, false), own);
+  await t.tg.sendMarkup(t.env, res.text, slotsKeyboard(res.type, res.days, false));
 }
 
 async function handleSyncCommand(t: Turn) {
@@ -3758,12 +3810,12 @@ async function handleSyncCommand(t: Turn) {
   return t.say(formatSyncSummary(rec, true));
 }
 
-async function handleQuietCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleQuietCommand(t: Turn, arg: string | undefined) {
   const nowMs = Date.now();
   const current = await getQuietHoursSettings(t.env.DB);
   if (arg === undefined) {
     const msg = quietHoursMenuMessage(current, false);
-    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+    await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup);
     return;
   }
   const lower = arg.toLowerCase();
@@ -3791,7 +3843,7 @@ async function handleQuietCommand(t: Turn, arg: string | undefined, own: number)
   return t.say(`Quiet hours set to ${formatBusyMinutes(startMin)}–${formatBusyMinutes(endMin)} ${HOST_TIME_ZONE_LABEL} (On).`);
 }
 
-async function handleStatsCommand(t: Turn, arg: string | undefined, own: number) {
+async function handleStatsCommand(t: Turn, arg: string | undefined) {
   let days = 30;
   if (arg !== undefined) {
     const cleaned = arg.replace(/d$/i, '').trim();
@@ -3801,12 +3853,12 @@ async function handleStatsCommand(t: Turn, arg: string | undefined, own: number)
   const nowMs = Date.now();
   const stats = await bookingStatsSince(t.env.DB, nowMs - days * DAY_MS, days);
   const msg = statsMessage(stats);
-  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup);
 }
 
-async function handleHealthCommand(t: Turn, own: number) {
+async function handleHealthCommand(t: Turn) {
   const msg = await buildHealthScreen(t, Date.now());
-  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup, own);
+  await t.tg.sendMarkup(t.env, msg.text, msg.reply_markup);
 }
 
 async function handlePinCommand(t: Turn) {
@@ -3832,9 +3884,9 @@ async function onCommand(t: Turn, text: string, own: number) {
     }
     case 'start':
     case 'status':
-      return handleStatusCommand(t, own);
+      return handleStatusCommand(t);
     case 'upcoming':
-      return handleUpcomingCommand(t, own);
+      return handleUpcomingCommand(t);
     case 'busy':
       return handleBusyCommand(t, arg, own);
     case 'sync':
@@ -3846,27 +3898,27 @@ async function onCommand(t: Turn, text: string, own: number) {
     case 'cap':
       return handleCapCommand(t, arg, own);
     case 'off':
-      return handleOffCommand(t, arg, own);
+      return handleOffCommand(t, arg);
     case 'hours':
-      return handleHoursCommand(t, arg, own);
+      return handleHoursCommand(t, arg);
     case 'clear':
-      return handleClearCommand(t, arg, own);
+      return handleClearCommand(t, arg);
     case 'troubleshoot':
       return handleTroubleshootCommand(t, arg);
     case 'slots':
-      return handleSlotsCommand(t, arg, own);
+      return handleSlotsCommand(t, arg);
     case 'link':
-      return handleLinkCommand(t, arg, own);
+      return handleLinkCommand(t, arg);
     case 'links':
-      return handleLinksCommand(t, own);
+      return handleLinksCommand(t);
     case 'digest':
       return handleDigestCommand(t, arg, own);
     case 'quiet':
-      return handleQuietCommand(t, arg, own);
+      return handleQuietCommand(t, arg);
     case 'stats':
-      return handleStatsCommand(t, arg, own);
+      return handleStatsCommand(t, arg);
     case 'health':
-      return handleHealthCommand(t, own);
+      return handleHealthCommand(t);
     case 'pin':
       return handlePinCommand(t);
     case 'help':
