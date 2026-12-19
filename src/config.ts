@@ -141,6 +141,12 @@ export const SITE_CONFIG = {
     maxExtraGuests: 2,
     /** Lookahead window for the 15-minute cron to send one host pre-call Telegram brief, in minutes. */
     preCallBriefWindowMin: 35,
+    /** Window before pending expiry when the cron sends one expiring-soon Telegram nudge, in hours. */
+    expiryRemindWindowHours: 3,
+    /** Minimum age of a pending booking before it qualifies for an expiring-soon nudge, in hours. */
+    expiryRemindMinAgeHours: 1,
+    /** Default local host hour (0..23) to send the optional Morning Agenda Telegram digest. */
+    defaultDigestHour: 8,
     /** Days after end/decision before the cron automatically purges old rows from D1. */
     retentionDays: 90,
     /** Default lifetime of newly created single-use Telegram `/link` invites, in days. */

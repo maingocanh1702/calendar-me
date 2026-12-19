@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.2.0] - 2026-12-19
+
+### Added
+
+- **Telegram Busy-Time Blocking & Recurring `RRULE` Blocks (`/busy`):**
+  - Block personal focus or unavailable time directly from Telegram via an interactive inline picker (`/busy`: date → start → duration → optional repeat → review → save, or reply with an optional custom label) OR a 1-line command (`/busy today 14:00-16:00 Deep work`, `/busy 2027-01-12 09:00-10:30 Standup --weekdays`, `--daily 5`, `--weekly 4`).
+  - Supports recurring RFC 5545 `RRULE` presets (Daily, Weekdays, Weekly, and custom weekday bitmask + week count) written as opaque `visibility: "private"` Google Calendar events (with `sendUpdates=none` and deterministic event IDs for safe retry reconciliation), so titles stay private to the host while blocking guest slots in real time.
+  - Shows overlap warnings against pending/confirmed calls before saving, supports `/busy list` and inline removal (with confirmation for recurring series), merges active busy blocks into local `DEV_MODE` `/api/slots`, and automatically prunes expired drafts and 90-day old blocks in cron.
+- **Telegram Ops Control Hub, `/upcoming`, Host Cancel & Safer Actions:**
+  - `/start` and `/status` render a button-first **Control Hub** with quick actions (`Upcoming calls`, `+ Block busy`, `Pause`/`Resume`, `Notice`, `Daily cap`, `Digest`, `Create invite link`, `Day off`, `Open slots`). Unknown `/slash` commands reply with a clear hint pointing to `/help`.
+  - `/upcoming` lists pending requests (with inline `Approve` / `Decline`) and confirmed upcoming calls (with `Join Google Meet` + `Cancel call`), paginated cleanly.
+  - **Host Cancel flow:** cancel a confirmed call from `/upcoming` or its Telegram card via 2-step confirmation (optional personal note via reply), deleting the Google Calendar event, emailing the guest (`hostCancelledEmail` with a "Pick another time" CTA), freeing the daily cap, and serializing against concurrent guest reschedules via `confirmed_booking_locks`.
+  - **2-Step Decline & Quick Join:** tapping `Decline` on a request card now asks for confirmation (`Confirm decline` / `Back`) to prevent accidental taps; approved cards include a direct **Join Google Meet** button.
+  - Interactive no-arg inline pickers for `/link`, `/off` (7-day picker), and `/clear`, plus `today` / `tomorrow` (`tmr`) shortcuts across `/off`, `/hours`, `/clear`, and `/troubleshoot`.
+  - Added `npm run telegram:commands` (`scripts/telegram-commands.mjs`) to register all 16 Telegram slash commands via `setMyCommands`.
+- **Proactive Cron Digests & Pending Expiry Nudges (`/digest`):**
+  - **Pending Expiring-Soon Nudge:** 15-minute cron sends a one-time Telegram reply reminder when a pending request is within 3 hours of expiring (and at least 1 hour old), with revision-bound `Approve` / `Decline` buttons and automatic reset if the guest reschedules.
+  - **Morning Agenda Digest:** sends a once-per-day morning agenda in your configured `HOST_TIME_ZONE` (default `08:00`, configurable via `/digest [on|off|0..23|test]`) summarizing today's confirmed calls, pending requests awaiting approval, and active busy blocks — staying silent on completely empty days.
+- **Google Calendar → D1 External-Deletion Auto-Reconciliation:**
+  - Every 15-minute cron run verifies upcoming confirmed bookings (and rotates through active busy blocks, capped at 15 Google `events.get` calls/run with an auth/error circuit breaker) before firing Pre-call Briefs or the Morning Agenda.
+  - If a confirmed booking was deleted directly inside Google Calendar (`404`, `410`, or `status: 'cancelled'`), the Worker automatically transitions it to `cancelled` in D1, edits its Telegram card (`Cancelled in Google Calendar. Time is free again.`), frees `daily_cap`, and prevents stale Morning Agenda / Pre-call Brief notifications (without sending duplicate emails, since Google Calendar already notifies attendees). Active busy blocks removed in Google Calendar are likewise marked `removed` in D1.
+- **Tests:**
+  - Added 5 new test suites (`test/busy-rules.test.ts`, `test/telegram-busy.test.ts`, `test/telegram-ops-hub.test.ts`, `test/proactive-digest.test.ts`, `test/gcal-reconcile.test.ts`) and expanded existing suites to **38 test files / 1,297 tests**.
+
+### Migrations
+
+- `migrations/0007_busy_blocks.sql` — adds `busy_blocks`, `busy_drafts`, `busy_picker_ops`, and `busy_command_dedup` tables.
+- `migrations/0008_host_cancel_drafts.sql` — adds `host_cancel_drafts`, `link_picker_uses`, and `confirmed_booking_locks` tables.
+- `migrations/0009_proactive_digest.sql` — adds `bookings.expiry_reminded_at` and `idx_bookings_expiry_remind`.
+
 ## [v2.1.3] - 2026-12-18
 
 ### Changed

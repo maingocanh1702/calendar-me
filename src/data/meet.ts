@@ -172,6 +172,15 @@ export const MAX_EXTRA_GUESTS = SITE_CONFIG.schedule.maxExtraGuests;
 /** Pre-call Telegram brief lookahead window for the 15-min cron. */
 export const PRECALL_WINDOW_MS = SITE_CONFIG.schedule.preCallBriefWindowMin * MINUTE_MS;
 
+/** Window before pending expiry to send one expiring-soon Telegram nudge. */
+export const EXPIRY_REMIND_WINDOW_MS = SITE_CONFIG.schedule.expiryRemindWindowHours * HOUR_MS;
+
+/** Minimum age of a pending request before it qualifies for an expiring-soon nudge. */
+export const EXPIRY_REMIND_MIN_AGE_MS = SITE_CONFIG.schedule.expiryRemindMinAgeHours * HOUR_MS;
+
+/** Default local host hour (0..23 in HOST_TIME_ZONE) for the Morning Agenda Telegram digest. */
+export const DEFAULT_DIGEST_HOUR = SITE_CONFIG.schedule.defaultDigestHour;
+
 /** Booking and dev_outbox retention period before cron cleanup. */
 export const RETENTION_DAYS = SITE_CONFIG.schedule.retentionDays;
 export const RETENTION_MS = RETENTION_DAYS * DAY_MS;

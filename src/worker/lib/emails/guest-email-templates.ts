@@ -90,3 +90,22 @@ export function declinedEmail(booking: EmailBooking, note: string | null | undef
 /** Expired request: the declined email without a note. */
 export const expiredEmail = (booking: EmailBooking, bookUrl: string): BuiltEmail =>
   declinedEmail(booking, undefined, bookUrl);
+
+const HOST_CANCELLED_INTRO = 'I need to cancel our upcoming call.';
+
+/**
+ * Cancelled by the host: sent when the host cancels a confirmed call with a personal note.
+ * Includes the cancelled slot summary, optional personal note (HTML-escaped), and a "Pick another time" CTA.
+ */
+export function hostCancelledEmail(booking: EmailBooking, note: string | null | undefined, bookUrl: string): BuiltEmail {
+  callType(booking.type);
+  const shown = note?.trim() ? note : undefined;
+  return renderEmail(`Call cancelled: ${formatDay(booking.start_utc, booking.guest_tz)}`, [
+    greeting(booking),
+    para(shown ? `${HOST_CANCELLED_INTRO} Here’s my note:` : HOST_CANCELLED_INTRO),
+    ...(shown ? [{ kind: 'note', text: shown } satisfies Block] : []),
+    { kind: 'box', lines: [callLine(booking.type), detailLine(booking), 'Cancelled on Google Calendar'] },
+    { kind: 'button', label: 'Pick another time', url: bookUrl },
+    para(SIGNATURE),
+  ]);
+}

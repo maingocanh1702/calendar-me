@@ -4,7 +4,15 @@
 import { applyD1Migrations } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getNoticeHours, setNoticeHours } from '../src/worker/lib/settings';
+import {
+  claimMorningDigest,
+  DEFAULT_DIGEST_SETTINGS,
+  getDigestSettings,
+  getNoticeHours,
+  setDigestEnabled,
+  setDigestHour,
+  setNoticeHours,
+} from '../src/worker/lib/settings';
 
 const NOW = Date.parse('2027-01-04T05:00:00Z');
 
@@ -87,5 +95,48 @@ describe('setNoticeHours', () => {
   it('refuses the string "6": the check runs at run time, not only in the type', async () => {
     await expect(setNoticeHours(env.DB, '6' as unknown as number, NOW)).rejects.toThrow(RangeError);
     expect(await rows()).toEqual([]);
+  });
+});
+
+describe('digest settings & claimMorningDigest', () => {
+  it('defaults to enabled=true, hour=8, lastSentDate="" and ignores corrupt values', async () => {
+    expect(await getDigestSettings(env.DB)).toEqual(DEFAULT_DIGEST_SETTINGS);
+    await store('bogus', 'digest_enabled');
+    await store('25', 'digest_hour');
+    await store('2027-02-30', 'digest_last_sent_date');
+    expect(await getDigestSettings(env.DB)).toEqual(DEFAULT_DIGEST_SETTINGS);
+  });
+
+  it('setDigestEnabled and setDigestHour round-trip and validate integer bounds 0..23', async () => {
+    await setDigestEnabled(env.DB, false, NOW);
+    await setDigestHour(env.DB, 0, NOW);
+    expect(await getDigestSettings(env.DB)).toEqual({ digestEnabled: false, digestHour: 0, digestLastSentDate: '' });
+
+    await setDigestEnabled(env.DB, true, NOW + 1);
+    await setDigestHour(env.DB, 23, NOW + 1);
+    expect(await getDigestSettings(env.DB)).toEqual({ digestEnabled: true, digestHour: 23, digestLastSentDate: '' });
+
+    for (const bad of [-1, 24, 7.5, NaN, Infinity, '8' as unknown as number]) {
+      await expect(setDigestHour(env.DB, bad, NOW + 2)).rejects.toThrow(RangeError);
+    }
+    expect((await getDigestSettings(env.DB)).digestHour).toBe(23);
+  });
+
+  it('claimMorningDigest is atomic once per host date, enforces enabled & expectedHour, and allows the next day', async () => {
+    expect(await claimMorningDigest(env.DB, '2027-01-04', NOW, 8)).toBe(true);
+    expect(await claimMorningDigest(env.DB, '2027-01-04', NOW + 1000, 8)).toBe(false);
+    expect((await getDigestSettings(env.DB)).digestLastSentDate).toBe('2027-01-04');
+
+    // Disabled digest or mismatched expectedHour refuses to claim next day
+    await setDigestEnabled(env.DB, false, NOW + 2000);
+    expect(await claimMorningDigest(env.DB, '2027-01-05', NOW + 86_400_000, 8)).toBe(false);
+    expect((await getDigestSettings(env.DB)).digestLastSentDate).toBe('2027-01-04');
+
+    await setDigestEnabled(env.DB, true, NOW + 3000);
+    await setDigestHour(env.DB, 10, NOW + 3000);
+    expect(await claimMorningDigest(env.DB, '2027-01-05', NOW + 86_400_000, 8)).toBe(false);
+    expect(await claimMorningDigest(env.DB, '2027-01-05', NOW + 86_400_000, 10)).toBe(true);
+    await expect(claimMorningDigest(env.DB, '2027-02-30', NOW)).rejects.toThrow(RangeError);
+    await expect(claimMorningDigest(env.DB, '2027-01-06', NOW, 24)).rejects.toThrow(RangeError);
   });
 });

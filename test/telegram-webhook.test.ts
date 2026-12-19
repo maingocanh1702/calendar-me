@@ -72,6 +72,31 @@ const NOTE_SENT = 'Declined and sent your note to Ana Lee. The time is free agai
 const CALENDAR_ONLY = {
   inline_keyboard: [[{ text: 'Open that day in Google Calendar', url: 'https://calendar.google.com/calendar/r/day/2027/1/8' }]],
 };
+const MEET_AND_CALENDAR = (meetUrl = 'https://meet.google.com/abc-defg-hij') => ({
+  inline_keyboard: [
+    [{ text: 'Join Google Meet', url: meetUrl }],
+    [{ text: 'Open that day in Google Calendar', url: 'https://calendar.google.com/calendar/r/day/2027/1/8' }],
+  ],
+});
+const DECLINE_CONFIRM_KB = (publicId = 'pub-1', rev = 0) => ({
+  inline_keyboard: [
+    [
+      { text: 'Confirm decline', callback_data: `dc:${publicId}:r${rev}` },
+      { text: 'Back', callback_data: `db:${publicId}:r${rev}` },
+    ],
+    [{ text: 'Open that day in Google Calendar', url: 'https://calendar.google.com/calendar/r/day/2027/1/8' }],
+  ],
+});
+const PENDING_KB = (publicId = 'pub-1') => ({
+  inline_keyboard: [
+    [
+      { text: 'Approve', callback_data: `a:${publicId}` },
+      { text: 'Decline', callback_data: `d:${publicId}` },
+    ],
+    [{ text: 'Open that day in Google Calendar', url: 'https://calendar.google.com/calendar/r/day/2027/1/8' }],
+  ],
+});
+const DECLINE_CONFIRM_TOAST = 'Confirm decline, or reply to this message with a note.';
 const NO_PREVIEW = { link_preview_options: { is_disabled: true } };
 const DECIDED = ['confirmed', 'declined', 'expired', 'cancelled'] as const;
 const OK = { status: 200, body: { ok: true }, noStore: true };
@@ -207,12 +232,12 @@ const replyText = (text: string, to = OWN_MSG) => ({
   ...NO_PREVIEW,
   reply_parameters: { message_id: to, allow_sending_without_reply: true },
 });
-const edit = (text: string, messageId = PRESSED) => ({
+const edit = (text: string, messageId = PRESSED, replyMarkup: unknown = CALENDAR_ONLY) => ({
   method: 'editMessageText',
   chat_id: String(OWNER),
   message_id: messageId,
   text,
-  reply_markup: CALENDAR_ONLY,
+  reply_markup: replyMarkup,
   ...NO_PREVIEW,
 });
 
@@ -315,15 +340,15 @@ describe('Approve (A1–A9)', () => {
       decided_at: NOW,
       decline_note: null,
     });
-    expect(bot()).toEqual([edit(CONFIRMED), answer()]);
+    expect(bot()).toEqual([edit(CONFIRMED, PRESSED, MEET_AND_CALENDAR()), answer()]);
   });
 
-  it('A2 an events.insert answer without hangoutLink → confirmed with meet_url NULL, same edit', async () => {
+  it('A2 an events.insert answer without hangoutLink → confirmed with meet_url NULL, Calendar-only keyboard', async () => {
     insert = () => Response.json({ id: 'evt-2' });
     await seed();
     expect(await reply200(press('a:pub-1'))).toEqual(OK);
     expect(await rowOf()).toMatchObject({ status: 'confirmed', gcal_event_id: 'evt-2', meet_url: null, decided_at: NOW });
-    expect(bot()).toEqual([edit(CONFIRMED), answer()]);
+    expect(bot()).toEqual([edit(CONFIRMED, PRESSED, CALENDAR_ONLY), answer()]);
   });
 
   const overlaps: Array<[string, [number, number]]> = [
@@ -391,7 +416,7 @@ describe('Approve (A1–A9)', () => {
     expect(await reply200(press('a:pub-1', { id: 'cq-3' }))).toEqual(OK);
     expect(inserts()).toHaveLength(1);
     expect(await rowOf()).toMatchObject({ status: 'confirmed', gcal_event_id: 'evt-1' });
-    expect(bot()).toEqual([answer(BUSY, 'cq-2'), edit(CONFIRMED), answer(), answer('Already confirmed', 'cq-3')]);
+    expect(bot()).toEqual([answer(BUSY, 'cq-2'), edit(CONFIRMED, PRESSED, MEET_AND_CALENDAR()), answer(), answer('Already confirmed', 'cq-3')]);
   });
 
   const decided = DECIDED.flatMap((status) => (['a', 'd'] as const).map((action) => [status, action] as const));
@@ -429,12 +454,28 @@ describe('Approve (A1–A9)', () => {
   });
 });
 
-describe('Decline button (D1, D2)', () => {
-  it('D1 DEV: declined without a note, the guest emailed, the pressed message edited, answer without text', async () => {
+describe('Decline button 2-step confirmation (D1, D2)', () => {
+  it('D1 DEV: d: asks confirmation (dc:/db:); db: restores Approve/Decline; dc: declines, emails guest and edits message', async () => {
     await seed();
+    // Step 1: d: swaps keyboard to Confirm decline / Back without mutating D1 or sending email
     expect(await reply200(press('d:pub-1'), { env: DEV })).toEqual(OK);
+    expect(await rowOf()).toMatchObject({ status: 'pending', decline_note: null });
+    let out = await outbox();
+    expect(out.map((o) => o.kind)).toEqual(['telegram.editMessageText', 'telegram.answerCallbackQuery']);
+    expect(JSON.parse(out[0].payload)).toMatchObject({ message_id: PRESSED, reply_markup: DECLINE_CONFIRM_KB('pub-1') });
+    expect(JSON.parse(out[1].payload)).toEqual({ callback_query_id: 'cq-1', text: DECLINE_CONFIRM_TOAST });
+
+    // Back (db:) restores Approve / Decline
+    expect(await reply200(press('db:pub-1', { id: 'cq-back' }), { env: DEV })).toEqual(OK);
+    out = await outbox();
+    expect(JSON.parse(out[2].payload)).toMatchObject({ message_id: PRESSED, reply_markup: PENDING_KB('pub-1') });
+    expect(JSON.parse(out[3].payload)).toEqual({ callback_query_id: 'cq-back' });
+
+    // Step 2: Confirm decline (dc:) declines, emails guest, edits message
+    await env.DB.prepare('DELETE FROM dev_outbox').run();
+    expect(await reply200(press('dc:pub-1'), { env: DEV })).toEqual(OK);
     expect(await rowOf()).toMatchObject({ status: 'declined', decline_note: null, decided_at: NOW, gcal_event_id: null });
-    const out = await outbox();
+    out = await outbox();
     expect(out.map((o) => o.kind)).toEqual(['mail', 'telegram.editMessageText', 'telegram.answerCallbackQuery']);
     const mail = JSON.parse(out[0].payload) as Json;
     expect(mail.to).toBe('ana@example.com');
@@ -447,10 +488,10 @@ describe('Decline button (D1, D2)', () => {
     expect(calls).toEqual([]);
   });
 
-  it('D2 production, the email fails (RESEND_API_KEY unset) → pending, claim released, EMAIL_ERROR, no edit', async () => {
+  it('D2 production, the email fails on dc: (RESEND_API_KEY unset) → pending, claim released, EMAIL_ERROR, no edit', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const before = await seed();
-    expect(await reply200(press('d:pub-1'))).toEqual(OK);
+    expect(await reply200(press('dc:pub-1'))).toEqual(OK);
     expect(await rowOf()).toEqual(before);
     expect(bot()).toEqual([answer(EMAIL_ERROR)]);
   });
@@ -540,13 +581,19 @@ describe('the acted message, changes in the middle of a decision, unexpected err
   const asOutbox = ({ method, ...payload }: Json) => [`telegram.${String(method)}`, payload];
   const mailed = ['mail', expect.objectContaining({ to: 'ana@example.com' })];
 
-  it.each([['a', null], ['a', 66], ['d', null], ['d', 66]] as const)(
+  it.each([['a', null], ['a', 66], ['dc', null], ['dc', 66]] as const)(
     'P9 button %s on message 77 while the row stores tg_message_id %s → the pressed message is edited',
     async (action, stored) => {
       await seed({ tg_message_id: stored });
       expect(await reply200(press(`${action}:pub-1`), { env: DEV })).toEqual(OK);
       const edits = (await payloads()).filter(([kind]) => kind === 'telegram.editMessageText');
-      expect(edits).toEqual([asOutbox(edit(action === 'a' ? CONFIRMED : DECLINED))]);
+      expect(edits).toEqual([
+        asOutbox(
+          action === 'a'
+            ? edit(CONFIRMED, PRESSED, MEET_AND_CALENDAR('https://meet.google.com/dev-xxxx'))
+            : edit(DECLINED),
+        ),
+      ]);
     },
   );
 
@@ -559,7 +606,7 @@ describe('the acted message, changes in the middle of a decision, unexpected err
   const takeover = `UPDATE bookings SET decided_at = ${NOW + CLAIM_MS}`; // a newer run took the stale claim over (P4)
   const takeovers: Array<[string, unknown[]]> = [
     ['a', [['google.create', { eventId: 'dev-pub-1', publicId: 'pub-1' }], ['google.delete', { eventId: 'dev-pub-1' }]]],
-    ['d', [mailed]],
+    ['dc', [mailed]],
   ];
   it.each(takeovers)(
     'S4 button %s: another claim takes the pending row over mid-decision → BUSY, the newer claim survives the release, no edit (Approve deletes its event)',
@@ -579,12 +626,12 @@ describe('the acted message, changes in the middle of a decision, unexpected err
     await seed();
     expect(await reply200(press('a:pub-1'))).toEqual(OK);
     expect(await rowOf()).toMatchObject({ status: 'confirmed', gcal_event_id: 'evt-1', decided_at: NOW + MIN });
-    expect(bot()).toEqual([edit(CONFIRMED), answer()]);
+    expect(bot()).toEqual([edit(CONFIRMED, PRESSED, MEET_AND_CALENDAR()), answer()]);
     expect(calls.filter((c) => c.method === 'DELETE')).toEqual([]);
   });
 
   const cancelled: Array<[string, unknown, Json]> = [
-    ['Decline button', press('d:pub-1'), answer('Already cancelled')],
+    ['Decline confirm button', press('dc:pub-1'), answer('Already cancelled')],
     ['reply', reply('No thanks'), replyText('Already cancelled')],
   ];
   it.each(cancelled)('S4 %s: the row is cancelled while the email is sent → Already cancelled, no edit', async (_name, update, said) => {
@@ -661,7 +708,7 @@ describe('the acted message, changes in the middle of a decision, unexpected err
     logs: string[];
   };
   const compensation: Case[] = [
-    { name: '(a) finish returns the row → event kept, confirmed', answer: OK, said: [edit(CONFIRMED), answer()], deleted: [], row: rowConfirmed, logs: [] },
+    { name: '(a) finish returns the row → event kept, confirmed', answer: OK, said: [edit(CONFIRMED, PRESSED, MEET_AND_CALENDAR()), answer()], deleted: [], row: rowConfirmed, logs: [] },
     { name: '(b) lost claim → event deleted, Already cancelled', lost: true, answer: OK, said: [answer('Already cancelled')], deleted: DELETED, row: rowCancelled, logs: [] },
     {
       name: '(b) lost claim, the delete fails → logged, Already cancelled all the same',
@@ -729,21 +776,23 @@ const WALKTHROUGH = [
   "#2 mail {\"to\":\"ana@example.com\",\"subject\":\"I got your request for Tue, Jan 12\",\"note\":false}",
   "#3 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"New call request · Quick chat, 30 min\\n\\nTue 12 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nAna Lee · ana@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Approve\",\"callback_data\":\"a:<id-A>\"},{\"text\":\"Decline\",\"callback_data\":\"d:<id-A>\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/12\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
   "#4 google.create {\"eventId\":\"dev-<id-A>\",\"publicId\":\"<id-A>\",\"description\":\"Topic: Slow travel and the books that changed my mind\\n\\nNeed to make changes?\\nReschedule: https://book.example.com/reschedule?id=<id-A>&amp;token=<token>\\nCancel: https://book.example.com/cancel?id=<id-A>&amp;token=<token>\"}",
-  "#5 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-A>,\"text\":\"New call request · Quick chat, 30 min\\n\\nTue 12 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nAna Lee · ana@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nApproved. Invite with Meet link sent to ana@example.com.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/12\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
+  "#5 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-A>,\"text\":\"New call request · Quick chat, 30 min\\n\\nTue 12 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nAna Lee · ana@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nApproved. Invite with Meet link sent to ana@example.com.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Join Google Meet\",\"url\":\"https://meet.google.com/dev-xxxx\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/12\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
   "#6 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-1\"}",
   "#7 telegram.new {\"publicId\":\"<id-B>\"}",
   "#8 mail {\"to\":\"bao@example.com\",\"subject\":\"I got your request for Wed, Jan 13\",\"note\":false}",
   "#9 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"New call request · Quick chat, 30 min\\n\\nWed 13 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nBao Tran · bao@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Approve\",\"callback_data\":\"a:<id-B>\"},{\"text\":\"Decline\",\"callback_data\":\"d:<id-B>\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/13\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
-  "#10 mail {\"to\":\"bao@example.com\",\"subject\":\"About your call on Wed, Jan 13\",\"note\":false}",
-  "#11 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-B>,\"text\":\"New call request · Quick chat, 30 min\\n\\nWed 13 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nBao Tran · bao@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nDeclined. Bao Tran has been emailed and the time is free again.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/13\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
-  "#12 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-1\"}",
-  "#13 telegram.new {\"publicId\":\"<id-C>\"}",
-  "#14 mail {\"to\":\"chi@example.com\",\"subject\":\"I got your request for Thu, Jan 14\",\"note\":false}",
-  "#15 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"New call request · Quick chat, 30 min\\n\\nThu 14 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nChi Nguyen · chi@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Approve\",\"callback_data\":\"a:<id-C>\"},{\"text\":\"Decline\",\"callback_data\":\"d:<id-C>\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/14\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
-  "#16 mail {\"to\":\"chi@example.com\",\"subject\":\"About your call on Thu, Jan 14\",\"note\":true}",
-  "#17 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-C>,\"text\":\"New call request · Quick chat, 30 min\\n\\nThu 14 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nChi Nguyen · chi@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nDeclined. Chi Nguyen has been emailed and the time is free again.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/14\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
-  "#18 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"Declined and sent your note to Chi Nguyen. The time is free again.\",\"link_preview_options\":{\"is_disabled\":true},\"reply_parameters\":{\"message_id\":88,\"allow_sending_without_reply\":true}}",
-  "#19 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-2\",\"text\":\"Already confirmed\"}",
+  "#10 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-B>,\"text\":\"New call request · Quick chat, 30 min\\n\\nWed 13 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nBao Tran · bao@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Confirm decline\",\"callback_data\":\"dc:<id-B>:r0\"},{\"text\":\"Back\",\"callback_data\":\"db:<id-B>:r0\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/13\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
+  "#11 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-1\",\"text\":\"Confirm decline, or reply to this message with a note.\"}",
+  "#12 mail {\"to\":\"bao@example.com\",\"subject\":\"About your call on Wed, Jan 13\",\"note\":false}",
+  "#13 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-B>,\"text\":\"New call request · Quick chat, 30 min\\n\\nWed 13 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nBao Tran · bao@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nDeclined. Bao Tran has been emailed and the time is free again.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/13\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
+  "#14 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-1\"}",
+  "#15 telegram.new {\"publicId\":\"<id-C>\"}",
+  "#16 mail {\"to\":\"chi@example.com\",\"subject\":\"I got your request for Thu, Jan 14\",\"note\":false}",
+  "#17 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"New call request · Quick chat, 30 min\\n\\nThu 14 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nChi Nguyen · chi@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nExpires in 24 hours if you don’t decide. Reply to this message to decline with a note.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Approve\",\"callback_data\":\"a:<id-C>\"},{\"text\":\"Decline\",\"callback_data\":\"d:<id-C>\"}],[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/14\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
+  "#18 mail {\"to\":\"chi@example.com\",\"subject\":\"About your call on Thu, Jan 14\",\"note\":true}",
+  "#19 telegram.editMessageText {\"chat_id\":\"424242\",\"message_id\":<msg-C>,\"text\":\"New call request · Quick chat, 30 min\\n\\nThu 14 Jan · 10:00–10:30 UTC\\n11:00 AM in Paris for the guest\\n\\nChi Nguyen · chi@example.com\\n\\n“Slow travel and the books that changed my mind”\\n\\nDeclined. Chi Nguyen has been emailed and the time is free again.\",\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"Open that day in Google Calendar\",\"url\":\"https://calendar.google.com/calendar/r/day/2027/1/14\"}]]},\"link_preview_options\":{\"is_disabled\":true}}",
+  "#20 telegram.sendMessage {\"chat_id\":\"424242\",\"text\":\"Declined and sent your note to Chi Nguyen. The time is free again.\",\"link_preview_options\":{\"is_disabled\":true},\"reply_parameters\":{\"message_id\":88,\"allow_sending_without_reply\":true}}",
+  "#21 telegram.answerCallbackQuery {\"callback_query_id\":\"cq-2\",\"text\":\"Already confirmed\"}",
 ];
 
 describe('DEV walkthrough (C8)', () => {
@@ -781,6 +830,8 @@ describe('DEV walkthrough (C8)', () => {
     await step();
     expect(await reply200({ ...callbackOn(b), callback_query: { ...callbackOn(b).callback_query, data: `d:${b.public_id}` } }, { env: DEV })).toEqual(OK);
     await step();
+    expect(await reply200({ ...callbackOn(b), callback_query: { ...callbackOn(b).callback_query, data: `dc:${b.public_id}` } }, { env: DEV })).toEqual(OK);
+    await step();
 
     const c = await book(10, 'Chi Nguyen', 'chi@example.com');
     await step();
@@ -795,6 +846,7 @@ describe('DEV walkthrough (C8)', () => {
       booked,
       ['google.create', 'telegram.answerCallbackQuery', 'telegram.editMessageText'],
       booked,
+      ['telegram.answerCallbackQuery', 'telegram.editMessageText'],
       ['mail', 'telegram.answerCallbackQuery', 'telegram.editMessageText'],
       booked,
       ['mail', 'telegram.editMessageText', 'telegram.sendMessage'],

@@ -1,4 +1,4 @@
-// GET /api/reschedule, GET /api/reschedule/slots, POST /api/reschedule:
+// GET /api/reschedule, GET /api/reschedule/slots, POST /api/reschedule (DD-36 Option A, Phase 3).
 // Pending requests update atomically in D1, edit their Telegram card (keeping Approve/Decline) and send
 // rescheduledEmail. Confirmed calls move directly via Google Calendar events.patch (sendUpdates=all, keeping
 // the Meet link), update D1 optimistically with compensation, and reply to the owner's Telegram thread.
@@ -17,6 +17,8 @@ import { noticeText, replyMinutes } from '../../data/reply-window';
 import {
   bookingByPublicId,
   CLAIM_MS,
+  claimConfirmedMutation,
+  releaseConfirmedMutation,
   rescheduleConfirmed,
   reschedulePending,
   type BookingRow,
@@ -71,9 +73,10 @@ function terminalMessage(status: BookingStatus): string {
 }
 
 /**
- * Pure reschedule eligibility check:
- * - Terminal statuses and due pending rows cannot reschedule.
- * - Active rows are checked in priority order: past -> limit_reached -> too_close.
+ * Pure eligibility rule for DD-36 Option A + DD-31 expiry:
+ * - Terminal statuses (declined/expired/cancelled) and pending rows already past `expires_at` cannot reschedule
+ *   (reason = null; effectiveStatus becomes 'expired' for due pending rows even before the 15-min cron runs).
+ * - Active rows (non-expired pending / confirmed) are checked in priority order: past -> limit_reached -> too_close.
  */
 export function checkRescheduleEligibility(
   row: Pick<BookingRow, 'status' | 'start_utc' | 'reschedule_count' | 'expires_at'>,
@@ -138,7 +141,11 @@ export async function handleRescheduleGet(request: Request, env: Env): Promise<R
   });
 }
 
-/** GET /api/reschedule/slots?id=&token=&from=&to= */
+/**
+ * GET /api/reschedule/slots?id=<publicId>&token=<token>&from=YYYY-MM-DD&to=YYYY-MM-DD
+ * Returns free slots for this booking's call type with this booking excluded from overlap & dailyCap
+ * (and its own exact Google busy block excluded when confirmed), omitting its current start time.
+ */
 export async function handleRescheduleSlots(request: Request, env: Env): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const row = await authorised(env.DB, params.get('id'), params.get('token'));
@@ -382,34 +389,55 @@ export async function handleReschedulePost(request: Request, env: Env): Promise<
     });
   }
 
-  // Confirmed branch: PATCH Google first, then optimistic UPDATE in D1 with compensation on conflict/error.
+  // Confirmed branch (DD-36 Option A, DD-37, DD-46): acquire shared booking-level lock BEFORE Google PATCH so
+  // concurrent Telegram Host Cancel and confirmed reschedule serialize cleanly without ever cancelling a moved slot.
   if (!row.gcal_event_id) throw new Error('reschedule: confirmed booking missing gcal_event_id');
   const eventId = row.gcal_event_id;
   const google = googleFor(env, request);
-  await google.updateEventTime(env, eventId, newStart, newEnd);
+  const lockClaimedAt = await claimConfirmedMutation(env.DB, row.id, row.reschedule_count, 'reschedule', now);
+  if (lockClaimedAt === null) {
+    const current = await bookingByPublicId(env.DB, row.public_id);
+    if (!current) return notFound();
+    if (current.status !== 'confirmed') {
+      return json({ error: 'not_reschedulable', status: current.status, message: terminalMessage(current.status) }, 409);
+    }
+    if (current.reschedule_count >= MAX_RESCHEDULES) {
+      return blockResponse('limit_reached', current.status, settings.noticeHours);
+    }
+    return json({ error: 'busy', status: 'confirmed', message: 'Please try again in a moment.' }, 409);
+  }
 
+  let updated: BookingRow | null;
   const revertTo = (startUtc: number, endUtc: number) =>
     google
       .updateEventTime(env, eventId, startUtc, endUtc)
       .catch((err) => console.error(`reschedule ${row.public_id}: google revert failed (${errorName(err)})`));
 
-  const updated = await rescheduleConfirmed(env.DB, {
-    id: row.id,
-    expectedStartUtc: row.start_utc,
-    expectedRescheduleCount: row.reschedule_count,
-    startUtc: newStart,
-    endUtc: newEnd,
-    guestTz: tz,
-    nowMs: now,
-    day,
-    dailyCap: settings.dailyCap,
-  }).catch(async (error: unknown) => {
-    const current = await bookingByPublicId(env.DB, row.public_id).catch(() => undefined);
-    if (current && current.status === 'confirmed' && (current.start_utc !== newStart || current.end_utc !== newEnd)) {
-      await revertTo(current.start_utc, current.end_utc);
-    }
-    throw error;
-  });
+  try {
+    await google.updateEventTime(env, eventId, newStart, newEnd);
+
+    updated = await rescheduleConfirmed(env.DB, {
+      id: row.id,
+      expectedStartUtc: row.start_utc,
+      expectedRescheduleCount: row.reschedule_count,
+      startUtc: newStart,
+      endUtc: newEnd,
+      guestTz: tz,
+      nowMs: now,
+      day,
+      dailyCap: settings.dailyCap,
+      expectedLockClaimedAt: lockClaimedAt,
+    }).catch(async (error: unknown) => {
+      // Compensation cases (c)-(e): re-read row; revert Google only when D1 confirms the row is still confirmed at another time.
+      const current = await bookingByPublicId(env.DB, row.public_id).catch(() => undefined);
+      if (current && current.status === 'confirmed' && (current.start_utc !== newStart || current.end_utc !== newEnd)) {
+        await revertTo(current.start_utc, current.end_utc);
+      }
+      throw error;
+    });
+  } finally {
+    await releaseConfirmedMutation(env.DB, row.id, lockClaimedAt).catch(() => {});
+  }
 
   if (!updated) {
     const current = await bookingByPublicId(env.DB, row.public_id);
@@ -426,6 +454,7 @@ export async function handleReschedulePost(request: Request, env: Env): Promise<
       }
       return json({ error: 'slot_taken', message: 'That time was just taken.' }, 409);
     }
+    // Parallel cancel/state change: do not revert Google (cancel already deleted the event).
     return json({ error: 'busy', status: current.status, message: 'This booking was just updated. Please reload the page.' }, 409);
   }
 

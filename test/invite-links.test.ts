@@ -260,13 +260,20 @@ describe('Telegram /link, /links and Revoke callback (IL1–IL6)', () => {
     });
   });
 
-  it('IL3 /link rejects bad args with usage hint and creates no rows; reply with /link goes to decline path', async () => {
+  it('IL3 /link opens interactive picker with no args, rejects bad args with usage hint, and creates no rows; reply with /link goes to decline path', async () => {
     expect(parseLinkArg(undefined).ok).toBe(false);
     expect(parseLinkArg('20').ok).toBe(false);
     expect(parseLinkArg('30 nope').ok).toBe(false);
     expect(parseLinkArg('60 vip extra').ok).toBe(false);
 
-    for (const bad of ['/link', '/link 20', '/link 30 nope', '/link 60 vip extra']) {
+    // No-arg /link opens the 1-tap inline type picker without creating any link.
+    fetches = [];
+    await hook(ownerMsg('/link'));
+    const picker = botCalls().find((c) => c.method === 'sendMessage');
+    expect(String(picker?.text)).toContain('Pick an invite link type');
+    expect((picker?.reply_markup as { inline_keyboard: unknown[][] }).inline_keyboard).toHaveLength(2);
+
+    for (const bad of ['/link 20', '/link 30 nope', '/link 60 vip extra']) {
       fetches = [];
       await hook(ownerMsg(bad));
       const sent = botCalls().find((c) => c.method === 'sendMessage');

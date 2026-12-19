@@ -5,6 +5,7 @@ import {
   MailError,
   declinedEmail,
   expiredEmail,
+  hostCancelledEmail,
   receivedEmail,
   sendMail,
   type MailMessage,
@@ -187,6 +188,56 @@ describe('declinedEmail and expiredEmail', () => {
 
   it('T7 a note with text is not treated as empty', () => {
     expect(declinedEmail(S1, ' x ', BOOK)).not.toEqual(expired);
+  });
+});
+
+describe('hostCancelledEmail', () => {
+  const withNote = hostCancelledEmail(S1, NOTE, BOOK);
+  const withoutNote = hostCancelledEmail(S1, undefined, BOOK);
+
+  it('HC1 subject names the day in the guest zone', () => {
+    expect(withNote.subject).toBe('Call cancelled: Tue, Dec 22');
+    expect(hostCancelledEmail(N1, NOTE, BOOK).subject).toBe('Call cancelled: Mon, Dec 21');
+  });
+
+  it('HC2 includes personal note, slot details, Pick another time CTA, and signature in text and html', () => {
+    for (const copy of [
+      'Hi Minh,',
+      'I need to cancel our upcoming call. Here’s my note:',
+      NOTE,
+      'Deep dive · 60 min',
+      'Tue, Dec 22 · 2:00–3:00 PM (Australia/Sydney)',
+      'Cancelled on Google Calendar',
+      'Pick another time',
+      'Alex',
+    ]) {
+      expect(withNote.text).toContain(copy);
+      expect(withNote.html).toContain(copy);
+    }
+    expect(withNote.text).toContain(`Pick another time: ${BOOK}`);
+    expect(withNote.html).toContain(`href="${BOOK}"`);
+  });
+
+  it('HC3 omits note block when note is blank or missing', () => {
+    expect(withoutNote.text).toContain('I need to cancel our upcoming call.');
+    expect(withoutNote.text).not.toContain('Here’s my note:');
+    expect(withoutNote.html).not.toContain('border-left');
+    expect(hostCancelledEmail(S1, '   \n ', BOOK)).toEqual(withoutNote);
+  });
+
+  it('HC4 escapes guest_name, note, and bookUrl in HTML while preserving multiline breaks', () => {
+    const evilUrl = 'https://x.example/?a="x"&b=<i>';
+    const mail = hostCancelledEmail({ ...S1, guest_name: PROBE }, `${PROBE}\nsecond line`, evilUrl);
+    expect(mail.html).not.toContain('<script');
+    expect(mail.html).toContain(`Hi ${PROBE_HTML},`);
+    expect(mail.html).toContain(`${PROBE_HTML}<br>second line`);
+    expect(mail.html).toContain('href="https://x.example/?a=&quot;x&quot;&amp;b=&lt;i&gt;"');
+    expect(mail.text).toContain(`Hi ${PROBE},`);
+    expect(mail.text).toContain(`${PROBE}\nsecond line`);
+  });
+
+  it('HC5 throws for an unknown call type', () => {
+    expect(() => hostCancelledEmail({ ...S1, type: 20 }, NOTE, BOOK)).toThrow(/call type/i);
   });
 });
 

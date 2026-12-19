@@ -39,12 +39,13 @@ Mobile-first booking flow in editorial light and dark themes — rolling 2-week 
 ## Features
 
 - **Single-Worker Architecture ($0/mo on free tiers):** Serves the static [Astro](https://astro.build) booking site, JSON `/api/*` endpoints, [Cloudflare D1](https://developers.cloudflare.com/d1/) SQLite database, and a 15-minute cron job from one Cloudflare Worker.
-- **Approval-First Telegram Bot & 13-Command Host Ops Console:**
-  - Every booking request lands in your private Telegram chat with **Approve**, **Decline**, and **Open that day in Google Calendar** buttons. Reply directly to a request message to decline with a personal note.
-  - Manage everything from Telegram without redeploying: `/status`, `/notice` (`1h`/`6h`/`12h`/`24h`), `/cap` (`1–6`/day), `/pause [reason]` & `/resume`, per-date overrides (`/off`, `/hours` with split windows, `/clear`), slot diagnostics (`/troubleshoot`, copy-pasteable `/slots`), invite links (`/link`, `/links`), and `/help`.
-- **Google Calendar + Automatic Google Meet:**
+- **Approval-First Telegram Bot & 16-Command Host Ops Control Hub:**
+  - Every booking request lands in your private Telegram chat with **Approve**, 2-step **Decline** confirmation, **Join Google Meet** (once approved), and **Open that day in Google Calendar** buttons. Reply directly to a request message to decline with a personal note.
+  - Manage everything from Telegram without redeploying: button-first `/start` & `/status` Control Hub, `/upcoming` (pending + confirmed calls with inline **Host Cancel** & optional guest email note), `/busy` (interactive picker & 1-line command to block one-off or recurring `RRULE` private busy times on Google Calendar), `/digest` (morning agenda settings), `/notice`, `/cap`, `/pause [reason]` & `/resume`, interactive `/off`, `/hours`, `/clear`, `/troubleshoot`, `/slots`, interactive `/link` & `/links`, and `/help`.
+- **Google Calendar + Automatic Google Meet + Auto-Reconciliation:**
   - Checks real-time `freeBusy` across **one or multiple calendars** (`GOOGLE_CALENDAR_IDS`).
   - Creates a Google Calendar event with a **Google Meet link**, invites up to **2 optional extra guests**, and embeds private Reschedule & Cancel links in the event description when approved.
+  - Automatically reconciles events deleted directly inside Google Calendar back into D1 every 15 minutes so deleted meetings never linger in your Morning Agenda, Pre-call Briefs, or daily cap.
   - Works with **either a regular Gmail account (`you@gmail.com`)** OR a **custom-domain email (`hi@yourdomain.com`) with zero Google Workspace cost** — while still syncing busy times from your personal Gmail (see [SETUP.md](./SETUP.md#4-google-calendar-setup-gmail-or-custom-domain)).
 - **Direct Self-Service Reschedule & Cancellation:**
   - Confirmation emails and Google Calendar invites include private HMAC-SHA256 `/reschedule` and `/cancel` links (`Referrer-Policy: same-origin`, `frame-ancestors 'none'`).
@@ -59,8 +60,8 @@ Mobile-first booking flow in editorial light and dark themes — rolling 2-week 
   - URL prefill (`?date=&tz=&slot=&name=&email=&lang=&topic=&link=` with PII scrubbed from the address bar) + returning-guest `localStorage` autofill (never storing `topic`).
   - Client-side RFC 5545 tentative `.ics` calendar hold download and one-click **Copy details** on `/done`.
   - Editorial light & dark themes following system preferences, WCAG AA contrast, zero client-side frameworks, and Turnstile as the only third-party browser script.
-- **Pre-Call Briefs, Auto-Retention & Production Hardening:**
-  - 15-minute cron sends a Telegram **pre-call brief** ~20–35 minutes before confirmed calls (with Join Google Meet + Calendar buttons), expires unanswered requests, retries failed Telegram alerts, and automatically prunes records older than 90 days.
+- **Proactive Digests, Pre-Call Briefs, Auto-Retention & Production Hardening:**
+  - 15-minute cron reconciles externally deleted Google Calendar events, sends a **Morning Agenda Digest** (configurable via `/digest`, silent on empty days), nudges unanswered requests ~3 hours before expiry, sends a Telegram **pre-call brief** ~20–35 minutes before confirmed calls (with Join Google Meet + Calendar buttons), expires unanswered requests, retries failed Telegram alerts, and automatically prunes records older than 90 days.
   - Cloudflare Turnstile verification, honeypot field, minimum form fill-time guard, per-IP rate limiting (salted SHA-256), per-email active cap, dynamic daily cap, and configurable before/after buffers.
   - Atomic D1 conditional `INSERT` / `db.batch` invite consumption and decision lease claims prevent double-booking, link double-spend, and duplicate Google events under concurrent requests.
   - Structured error logs record public IDs and error class names only — never guest PII or secrets.
@@ -81,7 +82,7 @@ For personal and indie booking volume, the entire stack runs for **$0/month** on
 | Spam Protection | **Cloudflare Turnstile** | Free | Unlimited verifications, up to 20 widgets | Every booking submission | **$0/mo** |
 | Calendar & Video | **Google Calendar API** + Google Meet | Free | Standard OAuth quota (no Workspace needed) | `freeBusy`, `events.insert` / `patch` / `delete` | **$0/mo** |
 | Transactional Email | **Resend** | Free | 3,000 emails/mo (100/day), up to 3 domains | 1–2 emails per pending booking | **$0/mo** |
-| Host Ops & Briefs | **Telegram Bot API** | Free | Unlimited bot messages & webhooks | Approval cards, 13 commands & pre-call briefs | **$0/mo** |
+| Host Ops & Briefs | **Telegram Bot API** | Free | Unlimited bot messages & webhooks | Approval cards, 16 commands, digests & pre-call briefs | **$0/mo** |
 | Custom Domain *(optional)* | Any registrar (e.g. Cloudflare Registrar) | At-cost | `book.yourdomain.com` + `hi@yourdomain.com` | Optional (`*.workers.dev` is free) | **~$10–$15/yr** |
 | **Total** | | | | | **$0/mo** *(~$1/mo w/ domain)* |
 
@@ -107,10 +108,10 @@ For personal and indie booking volume, the entire stack runs for **$0/month** on
 flowchart LR
     Guest["Guest Browser"] -->|GET /, /book/*, /done, /privacy<br/>/reschedule, /cancel, /invite| Assets["Cloudflare Worker<br/>(Static Astro Assets + CSP)"]
     Guest -->|/api/slots, /api/bookings<br/>/api/reschedule, /api/cancel, /api/invite| Worker["Cloudflare Worker<br/>(/api/* + 15m Cron)"]
-    Worker <--> D1[("Cloudflare D1<br/>(bookings, settings, date_overrides,<br/>invite_links, dev_outbox)")]
-    Worker <-->|freeBusy / events.insert, patch, delete| GCal["Google Calendar<br/>+ Google Meet"]
-    Worker -->|Received / Rescheduled / Declined / Expired| Resend["Resend HTTP API"]
-    Worker <-->|Approve / Decline / 13 Commands<br/>Pre-call Briefs| TG["Telegram Bot API"]
+    Worker <--> D1[("Cloudflare D1<br/>(bookings, busy_blocks, settings,<br/>date_overrides, invite_links)")]
+    Worker <-->|freeBusy / events.get, insert, patch, delete| GCal["Google Calendar<br/>+ Google Meet"]
+    Worker -->|Received / Rescheduled / Cancelled / Declined| Resend["Resend HTTP API"]
+    Worker <-->|Control Hub / 16 Commands<br/>Morning Digest & Pre-call Briefs| TG["Telegram Bot API"]
     Host["Host (You)"] <--> TG
 ```
 
@@ -162,7 +163,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
    - **Option A — Standard Gmail (`you@gmail.com`)**: fastest setup, invites sent from your Gmail account
    - **Option B — Custom-domain email (`hi@yourdomain.com`, like `hi@maingocanh.com`) + personal Gmail busy sync**: send Google Calendar invites from your own domain for **$0 (no Google Workspace needed)** while still reading busy times from your regular Gmail calendar
 4. Configuring **Resend** for transactional emails from your domain
-5. Creating a **Telegram bot** and registering its webhook + all 13 slash commands
+5. Creating a **Telegram bot** and registering its webhook + all 16 slash commands (`npm run telegram:commands`)
 6. Attaching all **10 Wrangler secrets** (including `MANAGE_TOKEN_SECRET`), binding a custom domain (e.g. `book.yourdomain.com`), and running end-to-end verification checks
 7. *(Optional)* Enabling **GitHub Actions auto-deploy** on merge to `main` (typecheck + tests + remote D1 migrations + deploy + post-deploy smoke checks) by adding `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` repository secrets
 
@@ -179,6 +180,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 | `npm run build` | Build the static Astro site into `dist/` |
 | `npm run migrate:local` | Apply SQL migrations in `migrations/` to local D1 |
 | `npm run google:auth` | One-time local OAuth helper to obtain `GOOGLE_REFRESH_TOKEN` (prints to terminal, writes no file) |
+| `npm run telegram:commands` | Register all 16 Telegram bot slash commands (`setMyCommands`) using `TELEGRAM_BOT_TOKEN` |
 
 ---
 
@@ -187,10 +189,11 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 ```text
 ├── .github/workflows/           # CI verification (ci.yml) & opt-in auto-deploy (deploy.yml)
 ├── docs/screenshots/            # Mobile booking UI screenshots used in README
-├── migrations/                  # D1 SQLite migrations (0001–0006: bookings, dev_outbox, settings, date_overrides, invite_links)
+├── migrations/                  # D1 SQLite migrations (0001–0009: bookings, busy_blocks, ops drafts, digests, invite_links)
 ├── public/                      # Static favicon.svg and Cloudflare _headers (CSP frame-ancestors)
 ├── scripts/
-│   └── google-auth.mjs          # One-time local Google OAuth helper (Node built-ins only)
+│   ├── google-auth.mjs          # One-time local Google OAuth helper (Node built-ins only)
+│   └── telegram-commands.mjs    # Register all 16 Telegram slash commands via setMyCommands
 ├── src/
 │   ├── config.ts                # Single source of truth for host profile, schedule, embed origins & copy
 │   ├── components/              # Shared Astro components: DatePicker (rolling + Month sheet) & TzField
@@ -201,10 +204,10 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 │   ├── styles/                  # Design tokens (light/dark) and responsive CSS
 │   └── worker/
 │       ├── index.ts             # Worker fetch (API + static CSP) + scheduled entrypoints
-│       ├── scheduled.ts         # 15-minute cron (expiry, Telegram retry, pre-call brief, 90-day retention)
+│       ├── scheduled.ts         # 15-minute cron (expiry, GCal reconcile, retry, briefs, expiry nudge, morning digest, retention)
 │       ├── routes/              # /api/slots, /api/bookings, /api/reschedule, /api/cancel, /api/invite, /api/telegram
-│       └── lib/                 # D1 queries, slot engine + diagnostics, Google, Telegram, Resend, HMAC security
-├── test/                        # 1,130+ unit & integration tests running in workerd + D1
+│       └── lib/                 # D1 queries, slot engine, busy RRULE rules, Google, Telegram, Resend, HMAC security
+├── test/                        # 1,290+ unit & integration tests running in workerd + D1
 ├── SETUP.md                     # Full production deployment & Google Calendar setup guide
 ├── CHANGELOG.md                 # Version history
 └── wrangler.toml                # Cloudflare Worker, Assets, D1, and Cron configuration

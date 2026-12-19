@@ -168,7 +168,8 @@ describe('host pre-call Telegram brief (PB1–PB10)', () => {
         public_id: id,
         status,
         start_utc: NOW + 20 * MIN,
-        expires_at: NOW + 2 * HOUR,
+        // Beyond the 3-hour pending expiry nudge window so PB2 isolates pre-call brief exclusion.
+        expires_at: NOW + 4 * HOUR,
         decided_at: status === 'pending' ? null : NOW - DAY,
       });
       await run();

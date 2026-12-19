@@ -183,9 +183,22 @@ describe('/notice (N1–N4)', () => {
     },
   );
 
-  it.each(['hello', 'notice 6', '/notices', '/noticeboard 6', '/start', '6'])('N4 %j is not the command: ignored', async (text) => {
+  it.each(['hello', 'notice 6', '6'])('N4 non-slash text %j is ignored', async (text) => {
     expect(await hook(message(text))).toEqual(OK);
     expect(calls).toEqual([]);
+    expect(await stored()).toEqual([]);
+  });
+
+  it.each(['/notices', '/noticeboard 6'])('N4 unknown slash command %j → fixed hint; nothing changes', async (text) => {
+    expect(await hook(message(text))).toEqual(OK);
+    expect(bot()).toEqual([answer('Unknown command. Send /help to see commands.')]);
+    expect(await stored()).toEqual([]);
+  });
+
+  it('N4 /start opens the Control Hub /status without mutating notice', async () => {
+    expect(await hook(message('/start'))).toEqual(OK);
+    expect(bot()).toHaveLength(1);
+    expect(String((bot()[0] as Record<string, unknown>).text)).toContain('Booking status: Open');
     expect(await stored()).toEqual([]);
   });
 });

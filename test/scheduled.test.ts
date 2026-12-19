@@ -158,7 +158,8 @@ describe('step (a): expiry (S1–S4)', () => {
   });
 
   it('S1 expires_at = now + 1 → pending and untouched; nothing sent', async () => {
-    const before = await seed({ expires_at: NOW + 1 });
+    // expiry_reminded_at marks step (c2) already done so S1 isolates step (a)'s expires_at = now + 1 boundary.
+    const before = await seed({ expires_at: NOW + 1, expiry_reminded_at: NOW - MIN });
     await run(DEV);
     await run(PROD);
     expect(await rowOf()).toEqual(before);

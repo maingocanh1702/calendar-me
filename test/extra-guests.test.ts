@@ -289,6 +289,7 @@ describe('extra guests API, Telegram & Google integration (EG1–EG6)', () => {
       host_reminded_at: null,
       extra_guests_json: JSON.stringify(['co1@example.com', 'co2@example.com']),
       invite_link_id: null,
+      expiry_reminded_at: null,
     };
 
     await editPending(prodEnv, row);

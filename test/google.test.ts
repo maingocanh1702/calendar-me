@@ -423,6 +423,8 @@ describe('DEV_MODE fake and googleFor (task 5)', () => {
     expect(client.getBusy).toBe(fake.getBusy);
     expect(client.createEvent).toBe(fake.createEvent);
     expect(client.deleteEvent).toBe(fake.deleteEvent);
+    expect(client.createBusyEvent).toBe(fake.createBusyEvent);
+    expect(client.deleteBusyEvent).toBe(fake.deleteBusyEvent);
   });
 
   it.each([
@@ -433,6 +435,8 @@ describe('DEV_MODE fake and googleFor (task 5)', () => {
     expect(client.getBusy).toBe(g.getBusy);
     expect(client.createEvent).toBe(g.createEvent);
     expect(client.deleteEvent).toBe(g.deleteEvent);
+    expect(client.createBusyEvent).toBe(g.createBusyEvent);
+    expect(client.deleteBusyEvent).toBe(g.deleteBusyEvent);
   });
 
   it('F2 fake getBusy: one block per dev/fake-busy.json entry, relative to now, cut by the window', async () => {
@@ -472,6 +476,450 @@ describe('DEV_MODE fake and googleFor (task 5)', () => {
     expect(await fake.deleteEvent(ENV, 'dev-pub_abc123')).toBeUndefined();
     expect(await outboxSince(since)).toEqual([{ kind: 'google.delete', payload: { eventId: 'dev-pub_abc123' } }]);
     expect(calls).toHaveLength(0);
+  });
+
+  it('F5 fake createBusyEvent / deleteBusyEvent write dev_outbox and fake getBusy merges active busy_blocks', async () => {
+    await env.DB.prepare('DELETE FROM busy_blocks').run();
+    const since = await lastOutboxId();
+    const startUtc = Date.parse('2027-01-12T14:00:00Z');
+    const endUtc = startUtc + 120 * MIN;
+    expect(
+      await fake.createBusyEvent(ENV, {
+        publicId: 'busy_xyz',
+        title: 'Private focus',
+        startUtc,
+        endUtc,
+        recurrenceRule: 'FREQ=DAILY;COUNT=2',
+      }),
+    ).toEqual({ eventId: 'dev-busy-busy_xyz' });
+
+    await env.DB.prepare(
+      `INSERT INTO busy_blocks
+         (public_id, start_utc, end_utc, title, recurrence_rule, recurrence_label, recurrence_end_utc, gcal_event_id, created_at)
+       VALUES ('busy_xyz', ?, ?, 'Private focus', 'FREQ=DAILY;COUNT=2', 'Daily · 2 days', ?, 'dev-busy-busy_xyz', ?)`,
+    )
+      .bind(startUtc, endUtc, endUtc + 24 * 60 * MIN, NOW)
+      .run();
+    // Removed block must not appear in getBusy
+    await env.DB.prepare(
+      `INSERT INTO busy_blocks
+         (public_id, status, start_utc, end_utc, title, recurrence_end_utc, gcal_event_id, created_at, removed_at)
+       VALUES ('busy_gone', 'removed', ?, ?, 'Removed', ?, 'dev-busy-gone', ?, ?)`,
+    )
+      .bind(startUtc + 3 * 60 * MIN, endUtc + 3 * 60 * MIN, endUtc + 3 * 60 * MIN, NOW, NOW)
+      .run();
+
+    const merged = await fake.getBusy(ENV, startUtc - 60 * MIN, endUtc + 48 * 60 * MIN);
+    expect(merged).toEqual(
+      expect.arrayContaining([
+        { start: startUtc, end: endUtc },
+        { start: startUtc + 24 * 60 * MIN, end: endUtc + 24 * 60 * MIN },
+      ]),
+    );
+    expect(merged.some((b) => b.start === startUtc + 3 * 60 * MIN)).toBe(false);
+
+    expect(await fake.deleteBusyEvent(ENV, 'dev-busy-busy_xyz')).toBeUndefined();
+    expect(await outboxSince(since)).toEqual([
+      {
+        kind: 'google.busy.create',
+        payload: {
+          eventId: 'dev-busy-busy_xyz',
+          publicId: 'busy_xyz',
+          start: new Date(startUtc).toISOString(),
+          end: new Date(endUtc).toISOString(),
+          visibility: 'private',
+          recurrenceRule: 'FREQ=DAILY;COUNT=2',
+        },
+      },
+      { kind: 'google.busy.delete', payload: { eventId: 'dev-busy-busy_xyz' } },
+    ]);
+    await env.DB.prepare('DELETE FROM busy_blocks').run();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('F6 fake getBusy falls back only on missing busy_blocks table and rethrows unexpected DB errors', async () => {
+    const startUtc = Date.parse('2027-01-12T14:00:00Z');
+    const brokenEnv: Env = {
+      ...ENV,
+      DB: {
+        prepare: () => ({
+          bind: () => ({
+            all: () => Promise.reject(new Error('D1 connection lost')),
+          }),
+        }),
+      } as unknown as D1Database,
+    };
+    await expect(fake.getBusy(brokenEnv, startUtc, startUtc + 60 * MIN)).rejects.toThrow('D1 connection lost');
+
+    const missingTableEnv: Env = {
+      ...ENV,
+      DB: {
+        prepare: () => ({
+          bind: () => ({
+            all: () => Promise.reject(new Error('no such table: busy_blocks')),
+          }),
+        }),
+      } as unknown as D1Database,
+    };
+    expect(await fake.getBusy(missingTableEnv, startUtc, startUtc + 60 * MIN)).toEqual([]);
+  });
+});
+
+describe('createBusyEvent, deleteBusyEvent & getEventPresence', () => {
+  const START = Date.parse('2027-01-12T14:00:00Z');
+  const END = START + 120 * MIN;
+
+  it('G1 createBusyEvent POSTs opaque private event with sendUpdates=none, timeZone, extendedProperties, no attendees or conferenceData', async () => {
+    const deterministicId = await g.busyEventIdFor('b_pub1');
+    expect(deterministicId).toMatch(/^[a-v0-9]{34}$/);
+    script.push(token(), ok({ id: deterministicId }));
+    expect(
+      await g.createBusyEvent(ENV, {
+        publicId: 'b_pub1',
+        eventId: deterministicId,
+        title: 'Deep work',
+        startUtc: START,
+        endUtc: END,
+      }),
+    ).toEqual({ eventId: deterministicId });
+    const url = new URL(calls[1].url);
+    expect(calls[1].method).toBe('POST');
+    expect(`${url.origin}${url.pathname}`).toBe(EVENTS_URL);
+    expect(url.searchParams.get('sendUpdates')).toBe('none');
+    expect(url.searchParams.has('conferenceDataVersion')).toBe(false);
+    const body = await calls[1].json<Record<string, unknown>>();
+    expect(body).toEqual({
+      id: deterministicId,
+      summary: 'Deep work',
+      start: { dateTime: new Date(START).toISOString(), timeZone: 'UTC' },
+      end: { dateTime: new Date(END).toISOString(), timeZone: 'UTC' },
+      transparency: 'opaque',
+      visibility: 'private',
+      extendedProperties: { private: { meetsBusyBlockId: 'b_pub1' } },
+    });
+    expect(body).not.toHaveProperty('attendees');
+    expect(body).not.toHaveProperty('conferenceData');
+    expect(body).not.toHaveProperty('recurrence');
+  });
+
+  it('G2 createBusyEvent includes RRULE recurrence + visibility:private, reconciles 409 via GET, and rejects mismatched/cancelled 409', async () => {
+    const id2 = await g.busyEventIdFor('b_pub2');
+    script.push(token(), ok({ id: id2 }));
+    await g.createBusyEvent(ENV, {
+      publicId: 'b_pub2',
+      eventId: id2,
+      title: 'Standup',
+      startUtc: START,
+      endUtc: END,
+      recurrenceRule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+    });
+    const body = await calls[1].json<Record<string, unknown>>();
+    expect(body.recurrence).toEqual(['RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR']);
+    expect(body.visibility).toBe('private');
+
+    // 409 duplicate-ID conflict reconciled against matching live private opaque event -> idempotent success
+    script.push(
+      status(409),
+      ok({
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString(), timeZone: 'UTC' },
+        end: { dateTime: new Date(END).toISOString(), timeZone: 'UTC' },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      }),
+    );
+    expect(
+      await g.createBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+    ).toEqual({ eventId: id2 });
+
+    // Negative 409 reconciliation cases: all-day event, missing summary, transparent, public/missing visibility, extra recurrence -> GoogleError
+    const incompatible409s: Array<Record<string, unknown>> = [
+      // All-day event on another date (missing dateTime)
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        start: { date: '2027-01-13' },
+        end: { date: '2027-01-14' },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Missing summary
+      {
+        id: id2,
+        status: 'confirmed',
+        transparency: 'opaque',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Different summary
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Different title',
+        transparency: 'opaque',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Transparent (does not block availability!)
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'transparent',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Public visibility (leaks private title!)
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'public',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Missing visibility
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Non-empty attendees (violates host-only privacy!)
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        attendees: [{ email: 'guest@example.com' }],
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Conference data present
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        conferenceData: { conferenceId: 'abc-defg-hij' },
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+      // Hangout / Meet link present
+      {
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        hangoutLink: 'https://meet.google.com/abc-defg-hij',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      },
+    ];
+    for (const bad of incompatible409s) {
+      script.push(status(409), ok(bad));
+      expect(
+        await rejection(
+          g.createBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+        ),
+      ).toBeInstanceOf(g.GoogleError);
+    }
+
+    // Recurring 409 with extra recurrence entries (e.g. EXDATE) is rejected; equivalent single RRULE is accepted
+    script.push(
+      status(409),
+      ok({
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        transparency: 'opaque',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString(), timeZone: 'UTC' },
+        end: { dateTime: new Date(END).toISOString(), timeZone: 'UTC' },
+        recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', 'EXDATE;TZID=UTC:20270113T140000'],
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      }),
+    );
+    expect(
+      await rejection(
+        g.createBusyEvent(ENV, {
+          publicId: 'b_pub2',
+          eventId: id2,
+          title: 'Standup',
+          startUtc: START,
+          endUtc: END,
+          recurrenceRule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+        }),
+      ),
+    ).toBeInstanceOf(g.GoogleError);
+
+    script.push(
+      status(409),
+      ok({
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString(), timeZone: 'UTC' },
+        end: { dateTime: new Date(END).toISOString(), timeZone: 'UTC' },
+        recurrence: ['RRULE:BYDAY=FR,MO,TH,TU,WE;FREQ=WEEKLY'],
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      }),
+    );
+    expect(
+      await g.createBusyEvent(ENV, {
+        publicId: 'b_pub2',
+        eventId: id2,
+        title: 'Standup',
+        startUtc: START,
+        endUtc: END,
+        recurrenceRule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+      }),
+    ).toEqual({ eventId: id2 });
+
+    // deleteOwnedBusyEvent verifies ownership strictly: throws GoogleError on truncated JSON or missing marker
+    script.push(
+      new Response('{"id":"truncated', { status: 200 }),
+      ok({ id: id2, status: 'confirmed' }), // missing meetsBusyBlockId
+      ok({ id: id2, status: 'confirmed', extendedProperties: { private: { meetsBusyBlockId: 'other-owner' } } }),
+      status(404),
+      ok({ id: id2, status: 'confirmed', extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } } }),
+      new Response(null, { status: 204 }),
+    );
+    expect(await rejection(g.deleteOwnedBusyEvent(ENV, id2, 'b_pub2'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.deleteOwnedBusyEvent(ENV, id2, 'b_pub2'))).toBeInstanceOf(g.GoogleError);
+    expect(await g.deleteOwnedBusyEvent(ENV, id2, 'b_pub2')).toBe('mismatch');
+    expect(await g.deleteOwnedBusyEvent(ENV, id2, 'b_pub2')).toBe('gone');
+    expect(await g.deleteOwnedBusyEvent(ENV, id2, 'b_pub2')).toBe('deleted');
+
+    // reconcileExistingBusyEvent (read-only GET)
+    script.push(
+      status(404),
+      ok({
+        id: id2,
+        status: 'confirmed',
+        summary: 'Standup',
+        visibility: 'private',
+        start: { dateTime: new Date(START).toISOString() },
+        end: { dateTime: new Date(END).toISOString() },
+        extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } },
+      }),
+    );
+    expect(
+      await g.reconcileExistingBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+    ).toBe('gone');
+    expect(
+      await g.reconcileExistingBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+    ).toBe('found');
+
+    // 409 against cancelled or different block -> GoogleError
+    script.push(
+      status(409),
+      ok({ id: id2, status: 'cancelled', extendedProperties: { private: { meetsBusyBlockId: 'b_pub2' } } }),
+    );
+    expect(
+      await rejection(
+        g.createBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+      ),
+    ).toBeInstanceOf(g.GoogleError);
+
+    script.push(
+      status(409),
+      ok({ id: id2, status: 'confirmed', extendedProperties: { private: { meetsBusyBlockId: 'other-block' } } }),
+    );
+    expect(
+      await rejection(
+        g.createBusyEvent(ENV, { publicId: 'b_pub2', eventId: id2, title: 'Standup', startUtc: START, endUtc: END }),
+      ),
+    ).toBeInstanceOf(g.GoogleError);
+
+    await expect(g.createBusyEvent(ENV, { publicId: 'bad', title: 'Bad', startUtc: END, endUtc: START })).rejects.toThrow(RangeError);
+    await expect(
+      g.createBusyEvent(ENV, { publicId: 'bad-id', eventId: 'INVALID_UPPER_XYZ', title: 'Bad', startUtc: START, endUtc: END }),
+    ).rejects.toThrow(RangeError);
+    script.push(status(500));
+    expect(await rejection(g.createBusyEvent(ENV, { publicId: 'b_err', title: 'Err', startUtc: START, endUtc: END }))).toBeInstanceOf(
+      g.GoogleError,
+    );
+    script.push(ok({}));
+    expect(await rejection(g.createBusyEvent(ENV, { publicId: 'b_noid', title: 'Err', startUtc: START, endUtc: END }))).toBeInstanceOf(
+      g.GoogleError,
+    );
+  });
+
+  it('G3 deleteBusyEvent sends DELETE with sendUpdates=none, treats 204/404/410 as OK, rejects 500 and invalid ids', async () => {
+    script.push(token(), new Response(null, { status: 204 }), status(404), status(410), status(500));
+    expect(await g.deleteBusyEvent(ENV, 'busy/1')).toBeUndefined();
+    expect(calls[1].method).toBe('DELETE');
+    expect(calls[1].url).toBe(`${EVENTS_URL}/busy%2F1?sendUpdates=none`);
+    expect(await g.deleteBusyEvent(ENV, 'busy-gone-404')).toBeUndefined();
+    expect(await g.deleteBusyEvent(ENV, 'busy-gone-410')).toBeUndefined();
+    expect(await rejection(g.deleteBusyEvent(ENV, 'busy-err'))).toBeInstanceOf(g.GoogleError);
+    for (const bad of ['', '.', '..']) {
+      await expect(g.deleteBusyEvent(ENV, bad)).rejects.toThrow(/dot-segment/);
+    }
+  });
+
+  it('G4 getEventPresence returns active for confirmed/tentative, cancelled for 404/410/status=cancelled, and fails closed on errors', async () => {
+    script.push(
+      token(),
+      ok({ id: 'evt/1', status: 'confirmed' }),
+      ok({ id: 'evt-tent', status: 'tentative' }),
+      ok({ id: 'evt-can', status: 'cancelled' }),
+      status(404),
+      status(410),
+    );
+    expect(await g.getEventPresence(ENV, 'evt/1')).toBe('active');
+    expect(calls[1].method).toBe('GET');
+    expect(calls[1].url).toBe(`${EVENTS_URL}/evt%2F1?fields=id,status`);
+    expect(await g.getEventPresence(ENV, 'evt-tent')).toBe('active');
+    expect(await g.getEventPresence(ENV, 'evt-can')).toBe('cancelled');
+    expect(await g.getEventPresence(ENV, 'evt-404')).toBe('cancelled');
+    expect(await g.getEventPresence(ENV, 'evt-410')).toBe('cancelled');
+
+    // Fail-closed anomalies: 500, 429, mismatched id, missing/unknown status, invalid JSON, malformed payload
+    script.push(
+      status(500),
+      status(429),
+      ok({ id: 'other-id', status: 'cancelled' }),
+      ok({ id: 'evt-nostatus' }),
+      ok({ id: 'evt-weird', status: 'unknown' }),
+      new Response('not-json', { status: 200 }),
+      ok(['array-not-object']),
+    );
+    expect(await rejection(g.getEventPresence(ENV, 'evt-500'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-429'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-mismatch'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-nostatus'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-weird'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-badjson'))).toBeInstanceOf(g.GoogleError);
+    expect(await rejection(g.getEventPresence(ENV, 'evt-arr'))).toBeInstanceOf(g.GoogleError);
+
+    for (const bad of ['', '.', '..']) {
+      await expect(g.getEventPresence(ENV, bad)).rejects.toThrow(/dot-segment/);
+    }
   });
 });
 

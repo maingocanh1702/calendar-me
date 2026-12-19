@@ -1,6 +1,6 @@
 {
   "name": "calendar-me",
-  "version": "2.1.3",
+  "version": "2.2.0",
   "description": "Calendar Me — a free, self-hosted, approval-first Calendly alternative running on a single Cloudflare Worker + D1 with Google Calendar, Telegram ops, and Resend email.",
   "license": "MIT",
   "type": "module",
@@ -28,6 +28,7 @@
     "test": "vitest run",
     "typecheck": "astro check",
     "google:auth": "node scripts/google-auth.mjs",
+    "telegram:commands": "node scripts/telegram-commands.mjs",
     "migrate:local": "wrangler d1 migrations apply DB --local"
   },
   "devDependencies": {
