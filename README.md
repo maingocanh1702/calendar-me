@@ -11,6 +11,8 @@
 
 ## Screenshots
 
+### Guest Booking Flow
+
 Mobile-first booking flow in editorial light and dark themes — rolling 2-week calendar with time slots above the fold, full-month bottom sheet, and a compact single-screen details form:
 
 <table>
@@ -34,6 +36,31 @@ Mobile-first booking flow in editorial light and dark themes — rolling 2-week 
   </tr>
 </table>
 
+### Host Console — Telegram Mini App (`/tg/calendar`)
+
+Outlook-style visual day timeline launched straight inside Telegram from your Control Hub or `/busy` — view Google Calendar events, bot busy blocks, and confirmed/pending Meet calls side by side, tap any free gap to block busy time, and approve or decline pending requests in one tap:
+
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/tg-miniapp-timeline-light.png" alt="Telegram Mini App: Outlook-style day timeline with 7-day strip, Google Calendar events, bot busy blocks, Meet calls, and free-gap pills" width="200" /><br />
+      <sub><strong>1. Outlook Day Timeline</strong><br />7-day strip, Google events &amp; Meet calls</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/tg-miniapp-create-busy.png" alt="Telegram Mini App: Tap-to-block busy bottom sheet with time steppers, quick durations, repeat presets, and optional task name" width="200" /><br />
+      <sub><strong>2. Tap-to-Block Busy</strong><br />Steppers, repeat presets &amp; overlap warnings</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/tg-miniapp-pending-approve.png" alt="Telegram Mini App: Pending booking detail sheet with full topic, returning-guest context, Approve &amp; Create Meet, and Decline actions" width="200" /><br />
+      <sub><strong>3. Approve / Decline Calls</strong><br />1-tap Google Meet creation or decline note</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./docs/screenshots/tg-miniapp-timeline-dark.png" alt="Telegram Mini App: Native dark theme automatically synchronized with Telegram colorScheme" width="200" /><br />
+      <sub><strong>4. Native Dark Theme</strong><br />Auto-synced with Telegram colorScheme</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## Features
@@ -41,7 +68,11 @@ Mobile-first booking flow in editorial light and dark themes — rolling 2-week 
 - **Single-Worker Architecture ($0/mo on free tiers):** Serves the static [Astro](https://astro.build) booking site, JSON `/api/*` endpoints, [Cloudflare D1](https://developers.cloudflare.com/d1/) SQLite database, and a 15-minute cron job from one Cloudflare Worker.
 - **Approval-First Telegram Bot & 19-Command Tabbed Host Ops Control Hub:**
   - Every booking request lands in your private Telegram chat with **Approve**, 2-step **Decline** confirmation, **returning-guest past-call context**, **Join Google Meet** (once approved), and **Open that day in Google Calendar** buttons. Reply directly to a request message to decline with a personal note.
-  - Manage everything in place from Telegram without redeploying: 3×3 edit-in-place `/start` & `/status` **Tabbed Control Hub** with a `More ▾` menu and `← Hub` navigation, `/upcoming` (with `Info #N` full detail view, inline **Host Cancel** & `Sync`), `/busy` (interactive picker & 1-line command for one-off or recurring `RRULE` private busy times), `/sync` (on-demand Google Calendar sync + proactive outage/recovery alerts), `/pin` (auto-refreshing **Pinned Live Status Bar**), `/quiet` (opt-in night-time **Quiet Hours** with urgent Pre-call Brief exemption), timed auto-resume `/pause [24h|3d|7d|tomorrow] [reason]` & `/resume`, `/digest`, `/stats [7|30|90]`, `/health`, `/notice`, `/cap`, interactive `/off`, `/hours`, `/clear`, `/troubleshoot`, `/slots` switcher, interactive `/link` & `/links`, and `/help` — privately locked to your `TELEGRAM_CHAT_ID` via `BotCommandScopeChat`.
+  - Manage everything in place from Telegram without redeploying: edit-in-place `/start` & `/status` **Tabbed Control Hub** with a `More ▾` menu and `← Hub` navigation, `/upcoming` (with `Info #N` full detail view, inline **Host Cancel** & `Sync`), `/busy` (interactive picker & 1-line command for one-off or recurring `RRULE` private busy times), `/sync` (on-demand Google Calendar sync + proactive outage/recovery alerts), `/pin` (auto-refreshing **Pinned Live Status Bar**), `/quiet` (opt-in night-time **Quiet Hours** with urgent Pre-call Brief exemption), timed auto-resume `/pause [24h|3d|7d|tomorrow] [reason]` & `/resume`, `/digest`, `/stats [7|30|90]`, `/health`, `/notice`, `/cap`, interactive `/off`, `/hours`, `/clear`, `/troubleshoot`, `/slots` switcher, interactive `/link` & `/links`, and `/help` — privately locked to your `TELEGRAM_CHAT_ID` via `BotCommandScopeChat`.
+- **Telegram Mini App Outlook-Style Visual Calendar (`/tg/calendar`):**
+  - Launch an interactive Outlook-style visual day timeline directly inside Telegram from the Control Hub or `/busy` (`📅 Open visual timeline`, shown in private owner chats).
+  - Every `/api/tg/*` call is verified statelessly with Telegram `initData` HMAC-SHA256 (`WebAppData`) against your bot token and owner ID (`TELEGRAM_OWNER_ID` / `TELEGRAM_CHAT_ID`), using zero cookies and explicit non-wildcard Telegram Web CSP (`frame-ancestors`).
+  - Features a 7-day rolling Mon–Sun strip with per-day density dots and day-off indicators, live Google Calendar events, bot busy blocks, confirmed & pending Meet calls, tappable `+ Block` free-gap pills, one-tap create/remove busy (one-off or recurring), and direct **Approve & Create Meet** / **Decline** (with optional note) synced back to the original Telegram request card and Pinned Live Status Bar.
 - **Google Calendar + Automatic Google Meet + Auto-Reconciliation:**
   - Checks real-time `freeBusy` across **one or multiple calendars** (`GOOGLE_CALENDAR_IDS`).
   - Creates a Google Calendar event with a **Google Meet link**, invites up to **2 optional extra guests**, and embeds private Reschedule & Cancel links in the event description when approved.
@@ -109,10 +140,11 @@ flowchart LR
     Guest["Guest Browser"] -->|GET /, /book/*, /done, /privacy<br/>/reschedule, /cancel, /invite| Assets["Cloudflare Worker<br/>(Static Astro Assets + CSP)"]
     Guest -->|/api/slots, /api/bookings<br/>/api/reschedule, /api/cancel, /api/invite| Worker["Cloudflare Worker<br/>(/api/* + 15m Cron)"]
     Worker <--> D1[("Cloudflare D1<br/>(bookings, busy_blocks, settings,<br/>date_overrides, invite_links)")]
-    Worker <-->|freeBusy / events.get, insert, patch, delete| GCal["Google Calendar<br/>+ Google Meet"]
+    Worker <-->|freeBusy / events.list, get, insert, patch, delete| GCal["Google Calendar<br/>+ Google Meet"]
     Worker -->|Received / Rescheduled / Cancelled / Declined| Resend["Resend HTTP API"]
     Worker <-->|Tabbed Hub / 19 Commands<br/>Pinned Bar, Digests & Briefs| TG["Telegram Bot API"]
     Host["Host (You)"] <--> TG
+    Host -->|Telegram Mini App<br/>/tg/calendar + /api/tg/*| Worker
 ```
 
 ---
@@ -188,7 +220,7 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 
 ```text
 ├── .github/workflows/           # CI verification (ci.yml) & opt-in auto-deploy (deploy.yml)
-├── docs/screenshots/            # Mobile booking UI screenshots used in README
+├── docs/screenshots/            # Guest mobile booking & Telegram Mini App screenshots used in README
 ├── migrations/                  # D1 SQLite migrations (0001–0009: bookings, busy_blocks, ops drafts, digests, invite_links)
 ├── public/                      # Static favicon.svg and Cloudflare _headers (CSP frame-ancestors)
 ├── scripts/
@@ -199,15 +231,15 @@ Follow the complete step-by-step go-live runbook in **[`SETUP.md`](./SETUP.md)**
 │   ├── components/              # Shared Astro components: DatePicker (rolling + Month sheet) & TzField
 │   ├── data/                    # Derived rules, call/invite types & reply-window wording helpers
 │   ├── layouts/                 # Base HTML layout (with ?embed=1 support)
-│   ├── pages/                   # Astro pages: /, /book/[type], /done, /reschedule, /cancel, /invite, /privacy
-│   ├── client/                  # Zero-framework browser scripts, date-picker, tz-picker, RFC 5545 .ics & pure rules
-│   ├── styles/                  # Design tokens (light/dark) and responsive CSS
+│   ├── pages/                   # Astro pages: /, /book/[type], /done, /reschedule, /cancel, /invite, /privacy, /tg/calendar
+│   ├── client/                  # Zero-framework browser scripts, date-picker, tz-picker, tg-calendar, RFC 5545 .ics & pure rules
+│   ├── styles/                  # Design tokens (light/dark), responsive CSS & Mini App timeline styles
 │   └── worker/
 │       ├── index.ts             # Worker fetch (API + static CSP) + scheduled entrypoints
 │       ├── scheduled.ts         # 15-minute cron (expiry, GCal reconcile, retry, briefs, expiry nudge, morning digest, retention)
-│       ├── routes/              # /api/slots, /api/bookings, /api/reschedule, /api/cancel, /api/invite, /api/telegram
-│       └── lib/                 # D1 queries, slot engine, busy RRULE rules, Google, Telegram, Resend, HMAC security
-├── test/                        # 1,310+ unit & integration tests running in workerd + D1
+│       ├── routes/              # /api/slots, /api/bookings, /api/reschedule, /api/cancel, /api/invite, /api/telegram, /api/tg/*
+│       └── lib/                 # D1 queries, slot engine, busy RRULE, booking decisions, Google, Telegram, Resend, HMAC & TMA auth
+├── test/                        # 1,330+ unit & integration tests running in workerd + D1
 ├── SETUP.md                     # Full production deployment & Google Calendar setup guide
 ├── CHANGELOG.md                 # Version history
 └── wrangler.toml                # Cloudflare Worker, Assets, D1, and Cron configuration

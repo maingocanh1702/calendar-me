@@ -50,6 +50,11 @@ import {
   type ExpandableBusyBlock,
 } from '../lib/busy-rules';
 import {
+  DECLINE_NOTE_MAX,
+  executeApproveClaimed,
+  executeDeclineClaimed,
+} from '../lib/booking-decisions';
+import {
   activateBusyBlock,
   activeInviteLinkCount,
   activeRowsBetween,
@@ -90,7 +95,6 @@ import {
   deleteCompensatedBusyBlockAndRotateDraft,
   deleteHostCancelDraft,
   finishBusyDraftCancel,
-  finishDecision,
   finishHostCancelDraft,
   guestPastBookingSummary,
   HOST_CANCEL_DRAFT_TTL_MS,
@@ -133,12 +137,12 @@ import {
   type InviteLinkRow,
 } from '../lib/db';
 import { isDev, json, type Env } from '../lib/env';
-import { busyEventIdFor, GoogleAuthError, GoogleError, googleFor, type ManageUrls } from '../lib/google';
-import { declinedEmail, hostCancelledEmail, MailError, sendMail } from '../lib/mail';
+import { busyEventIdFor, GoogleAuthError, GoogleError, googleFor } from '../lib/google';
+import { hostCancelledEmail, MailError, sendMail } from '../lib/mail';
 import { sendMail as sendDevMail } from '../lib/mail.fake';
 import { createOrRefreshPinnedStatusBar, refreshPinnedStatusBar } from '../lib/pinned-status';
 import { reconcileGoogleCalendar } from '../lib/reconcile';
-import { clean, errorName, manageToken, manageUrlsFor, randomId, resolveManageSecret, safeEqual, sha256Hex } from '../lib/security';
+import { clean, errorName, randomId, safeEqual } from '../lib/security';
 import {
   clearDateOverride,
   getDateOverrides,
@@ -194,7 +198,7 @@ import {
 import { DAY_MS, formatInZone, hostTimeToMs, isRealDate, MINUTE_MS, zoneGmtLabel } from '../lib/time';
 import { hostDate, hostDayBounds, openSlots, type CallMinutes } from './slots';
 
-const NOTE_MAX = 1000; // spec §5.1 "reply ≤ 1000 chars", counted as JS length like L4's topic limit (P7)
+const NOTE_MAX = DECLINE_NOTE_MAX; // spec §5.1 "reply ≤ 1000 chars", counted as JS length like L4's topic limit (P7)
 const MAX_WINDOWS_PER_DAY = 12;
 const MAX_TELEGRAM_TEXT = 4000; // Telegram Bot API limit is 4096 chars
 
@@ -651,58 +655,21 @@ async function redrawUpcoming(t: Turn, messageId: number, nowMs: number, page = 
 /** Approve (S1): a fresh busy check of the slot over every calendar, nothing excluded (P5), then the event. */
 async function approve(t: Turn, row: BookingRow, pressed: number, pressedText = '', expectedRev?: number) {
   const fromUpcoming = isFromUpcoming(pressedText, pressed, row);
-  if (expectedRev !== undefined && row.reschedule_count !== expectedRev) {
+  const res = await executeApproveClaimed(t.env, t.request, row, expectedRev);
+  if (res.kind === 'stale') {
     if (fromUpcoming) await redrawUpcoming(t, pressed, Date.now());
-    else if (isReminderMessage(pressedText)) await t.tg.editReminderPending(t.env, pressed, row, Date.now());
-    else await t.tg.editPending(t.env, { ...row, tg_message_id: pressed });
-    return t.say(staleSlotNotice(row));
+    else if (isReminderMessage(pressedText)) await t.tg.editReminderPending(t.env, pressed, res.row, Date.now());
+    else await t.tg.editPending(t.env, { ...res.row, tg_message_id: pressed });
+    return t.say(staleSlotNotice(res.row));
   }
-  const google = googleFor(t.env, t.request);
-  let event: { eventId: string; meetUrl: string | null };
-  try {
-    const busy = await google.getBusy(t.env, row.start_utc, row.end_utc);
-    if (busy.some((b) => b.start < row.end_utc && b.end > row.start_utc)) {
-      await t.tg.sendText(t.env, conflict(row), pressed);
-      return t.say();
-    }
-    let manageUrls: ManageUrls | undefined;
-    const secret = resolveManageSecret(t.env, t.request);
-    if (secret) {
-      const token = await manageToken(secret, row.public_id);
-      // Embed Reschedule/Cancel links only when this booking's stored hash matches the recomputed HMAC:
-      // legacy pre-Phase-3 random-token bookings or rows created under another secret stay clean (implement-plan §5).
-      if (safeEqual(await sha256Hex(token), row.cancel_token_hash)) {
-        manageUrls = manageUrlsFor(t.env.SITE_URL, row.public_id, token);
-      }
-    }
-    event = await google.createEvent(t.env, row, manageUrls);
-  } catch (error) {
-    if (!(error instanceof GoogleError)) throw error;
-    report(row, 'approve')(error);
-    return t.say(GOOGLE_ERROR);
+  if (res.kind === 'conflict') {
+    await t.tg.sendText(t.env, conflict(res.row), pressed);
+    return t.say();
   }
-  // The compensation rule (READINESS S4, cases a–e): the new event is deleted only when D1 confirms that the row does
-  // not hold it, best effort and before the answer. A finish that throws may still have applied (D1 can report an
-  // error for a write it applied), so a re-read decides, and when that fails too the event is kept (state unknown);
-  // the finish error then propagates and the claim is released.
-  const takeBack = () => google.deleteEvent(t.env, event.eventId).catch(report(row, 'event delete'));
-  const done = await finishDecision(
-    t.env.DB,
-    row,
-    { status: 'confirmed', gcal_event_id: event.eventId, meet_url: event.meetUrl, decline_note: null },
-    Date.now(),
-  ).catch(async (error: unknown) => {
-    const held = await bookingByPublicId(t.env.DB, row.public_id).then(
-      (now) => now?.gcal_event_id === event.eventId, // true: (d) the write applied; false: (c) it did not
-      () => true, // (e)
-    );
-    if (!held) await takeBack();
-    throw error;
-  });
-  if (!done) {
-    await takeBack(); // (b) lost claim; (a) keeps the event
-    return t.say(await refusal(t.env.DB, row.public_id));
-  }
+  if (res.kind === 'google_error') return t.say(GOOGLE_ERROR);
+  if (res.kind === 'lost_claim') return t.say(await refusal(t.env.DB, row.public_id));
+
+  const done = res.booking;
   if (fromUpcoming) {
     if (done.tg_message_id != null) await t.tg.editStatus(t.env, done, 'confirmed');
     await redrawUpcoming(t, pressed, Date.now());
@@ -730,27 +697,17 @@ async function decline(
   source: 'card' | 'upcoming' | 'reminder' = 'card',
   expectedRev?: number,
 ) {
-  if (expectedRev !== undefined && row.reschedule_count !== expectedRev) {
+  const res = await executeDeclineClaimed(t.env, t.request, row, note, expectedRev);
+  if (res.kind === 'stale') {
     if (source === 'upcoming') await redrawUpcoming(t, edited, Date.now());
-    else if (source === 'reminder') await t.tg.editReminderPending(t.env, edited, row, Date.now());
-    else await t.tg.editPending(t.env, { ...row, tg_message_id: edited });
-    return t.say(staleSlotNotice(row));
+    else if (source === 'reminder') await t.tg.editReminderPending(t.env, edited, res.row, Date.now());
+    else await t.tg.editPending(t.env, { ...res.row, tg_message_id: edited });
+    return t.say(staleSlotNotice(res.row));
   }
-  const send = isDev(t.env, t.request) ? sendDevMail : sendMail;
-  try {
-    await send(t.env, { to: row.guest_email, ...declinedEmail(row, note, `${t.env.SITE_URL}/`) });
-  } catch (error) {
-    if (!(error instanceof MailError)) throw error;
-    report(row, 'decline email')(error);
-    return t.say(EMAIL_ERROR);
-  }
-  const done = await finishDecision(
-    t.env.DB,
-    row,
-    { status: 'declined', gcal_event_id: null, meet_url: null, decline_note: note },
-    Date.now(),
-  );
-  if (!done) return t.say(await refusal(t.env.DB, row.public_id)); // S4: the email went out, the row moved on
+  if (res.kind === 'mail_error') return t.say(EMAIL_ERROR);
+  if (res.kind === 'lost_claim') return t.say(await refusal(t.env.DB, row.public_id)); // S4: the email went out, the row moved on
+
+  const done = res.booking;
   if (source === 'upcoming') {
     if (done.tg_message_id != null) await t.tg.editStatus(t.env, done, 'declined');
     await redrawUpcoming(t, edited, Date.now());

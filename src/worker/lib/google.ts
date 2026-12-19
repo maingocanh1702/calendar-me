@@ -410,12 +410,28 @@ export interface CalendarBusyEvent {
   start: number;
   end: number;
   summary: string;
+  eventId?: string;
+  recurringEventId?: string;
+  htmlLink?: string;
+}
+
+function safeCalendarHtmlLink(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === 'https:' && (u.hostname === 'calendar.google.com' || u.hostname === 'www.google.com')) {
+      return u.toString();
+    }
+  } catch {}
+  return undefined;
 }
 
 /**
  * Best-effort lists opaque (busy) events overlapping `[fromMs, toMs)` across `GOOGLE_CALENDAR_IDS` for
- * private owner-only display in Telegram `/busy`. Each calendar fails open individually so a
- * secondary calendar sharing free/busy only never breaks titles from `primary` or other calendars.
+ * private owner-only display in Telegram `/busy` and Mini App timeline. Each calendar fails open
+ * individually so a secondary calendar sharing free/busy only never breaks titles from `primary` or others.
  */
 export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number): Promise<CalendarBusyEvent[]> {
   const ids = env.GOOGLE_CALENDAR_IDS.split(',')
@@ -434,7 +450,7 @@ export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number):
     timeMin: new Date(fromMs).toISOString(),
     timeMax: new Date(toMs).toISOString(),
     maxResults: '50',
-    fields: 'items(summary,start,end,status,transparency,attendees(self,responseStatus))',
+    fields: 'items(id,recurringEventId,htmlLink,summary,start,end,status,transparency,attendees(self,responseStatus))',
   });
   const perCalendar = await Promise.all(
     ids.map(async (id): Promise<CalendarBusyEvent[]> => {
@@ -443,6 +459,9 @@ export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number):
         if (!res.ok) return [];
         const data = (await res.json().catch(() => null)) as {
           items?: Array<{
+            id?: unknown;
+            recurringEventId?: unknown;
+            htmlLink?: unknown;
             summary?: unknown;
             status?: unknown;
             transparency?: unknown;
@@ -481,7 +500,14 @@ export async function listDayBusyEvents(env: Env, fromMs: number, toMs: number):
           if (start >= toMs || end <= fromMs) continue;
           const summary = typeof item.summary === 'string' ? clean(item.summary).replace(/\s+/g, ' ').trim() : '';
           if (!summary) continue;
-          events.push({ start, end, summary });
+          const ev: CalendarBusyEvent = { start, end, summary };
+          if (typeof item.id === 'string' && item.id) ev.eventId = item.id;
+          if (typeof item.recurringEventId === 'string' && item.recurringEventId) {
+            ev.recurringEventId = item.recurringEventId;
+          }
+          const link = safeCalendarHtmlLink(item.htmlLink);
+          if (link) ev.htmlLink = link;
+          events.push(ev);
         }
         return events;
       } catch {

@@ -24,3 +24,11 @@
 /invite/*
   ! Content-Security-Policy
   Content-Security-Policy: frame-ancestors 'none'
+
+/tg/calendar
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org
+
+/tg/calendar/*
+  ! Content-Security-Policy
+  Content-Security-Policy: frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org

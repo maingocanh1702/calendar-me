@@ -23,7 +23,7 @@ type Worker = (typeof import('../src/worker/index'))['default'];
 type Json = Record<string, unknown>;
 type Call = { url: string; method: string; body: string };
 type Outbox = { id: number; kind: string; payload: string };
-type InlineBtn = { text: string; callback_data?: string; url?: string };
+type InlineBtn = { text: string; callback_data?: string; url?: string; web_app?: { url: string } };
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;

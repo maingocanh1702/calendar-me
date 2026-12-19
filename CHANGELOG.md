@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.4.0] - 2026-12-20
+
+### Added
+
+- **Telegram Mini App Outlook-Style Visual Calendar (`/tg/calendar`):**
+  - **Stateless Owner Auth (`src/worker/lib/tg-webapp-auth.ts`):** Authenticates every `/api/tg/*` call via `Authorization: tma <initData>` using Telegram WebApp HMAC-SHA256 (`WebAppData` key derivation), constant-time signature verification, 4-hour `auth_date` freshness window, and strict owner ID check (`TELEGRAM_OWNER_ID` or positive `TELEGRAM_CHAT_ID`) with zero cookies (`Cache-Control: no-store`).
+  - **Visual Day Timeline (`src/pages/tg/calendar.astro`, `src/client/tg-calendar.ts`, `src/client/tg-calendar-layout.ts`, `src/styles/tg-calendar.css`):** Outlook-style vertical hour grid (`07:00–22:00` in configured `HOST_TIME_ZONE`) with a 7-day rolling Mon–Sun strip (per-day density dots & day-off strikethrough), live Google Calendar events, bot busy blocks, confirmed & pending Meet calls, live red current-time needle, shaded outside-hours bands, multi-column overlap stacking, tappable `+ Block` free-gap pills, and native Telegram Light/Dark theme sync (`colorScheme` + `themeChanged`).
+  - **Tap-to-Block & Remove Busy (`GET /api/tg/day`, `POST /api/tg/busy`, `DELETE /api/tg/busy/:publicId`):** Tap any free gap or the floating `+ Block busy` button to create one-off or recurring (`RRULE`) private Google Calendar busy blocks with time steppers, quick durations, live overlap warnings, and idempotency keys (`409 in_flight` race-safe retries). Tap any existing bot busy block to delete it from Google Calendar and D1 while syncing the original Telegram confirmation card and Pinned Live Status Bar.
+  - **Direct Approve & Decline Inside the Mini App (`POST /api/tg/bookings/:publicId/approve`, `POST /api/tg/bookings/:publicId/decline`):** Extracted the shared booking decision engine into `src/worker/lib/booking-decisions.ts` (reused by both the Telegram webhook and Mini App routes) with atomic lease claims (`claimDecision`), Google Meet event creation, Resend decline emails with optional personal notes, original Telegram request-card syncing, and automatic Pinned Live Status Bar refresh.
+  - **Private-Chat Entry Points & Explicit Framing CSP:** Added `📅 Open visual timeline` (`web_app`) buttons to the Control Hub and `/busy` Step 1 (automatically restricted to private user chats via `timelineWebAppUrlForChat` so group/forum supergroup chats never hit Telegram `BUTTON_TYPE_INVALID`). Applied explicit non-wildcard Telegram Web `Content-Security-Policy: frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org` on `/tg/calendar` in both Worker responses and `public/_headers`.
+  - **Documentation & Screenshots:** Added 4 rendered Telegram Mini App screenshots (`docs/screenshots/tg-miniapp-*.png`) and updated `README.md` features and architecture diagram.
+  - **Tests:** Added `test/tg-webapp.test.ts` (`TMA-1`–`TMA-14`) covering HMAC auth, replay/tamper/non-owner rejection, `/api/tg/day` layout & fail-open behavior, busy create/delete + overlap + idempotency races, direct Approve/Decline + concurrent conflicts + partial mail delivery, and non-wildcard Telegram CSP — expanding the suite to **40 test files / 1,339 tests**.
+
 ## [v2.3.3] - 2026-12-19
 
 ### Added & Changed

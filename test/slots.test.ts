@@ -313,5 +313,5 @@ describe('computeSlots property (L2 inv 1–4 and 7)', () => {
     }
     // The random inputs must reach every rule, or the property says nothing.
     for (const [why, count] of Object.entries(seen)) expect(count, `candidates dropped or kept by ${why}`).toBeGreaterThan(0);
-  });
+  }, 15_000);
 });

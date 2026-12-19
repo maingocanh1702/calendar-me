@@ -74,9 +74,19 @@ describe('cancel, reschedule & invite tokens', () => {
   });
 });
 
+const TG_MINIAPP_PAGE = '../src/pages/tg/calendar.astro';
+const TG_WEBAPP_SDK_URL = 'https://telegram.org/js/telegram-web-app.js';
+
 describe('scripts (I2)', () => {
-  it('pages and layouts load no script by URL', () => {
-    for (const f of markupFiles) expect(SOURCES[f], f).not.toMatch(/<script\b[^>]*\bsrc\s*=/i);
+  it('guest pages and layouts load no script by URL; owner Telegram Mini App loads only the official Telegram SDK', () => {
+    for (const f of markupFiles) {
+      if (f === TG_MINIAPP_PAGE) {
+        const scriptSrcs = [...SOURCES[f].matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1]);
+        expect(scriptSrcs, f).toEqual([TG_WEBAPP_SDK_URL]);
+      } else {
+        expect(SOURCES[f], f).not.toMatch(/<script\b[^>]*\bsrc\s*=/i);
+      }
+    }
   });
 
   it('the only host browser code talks to is Turnstile', () => {
@@ -84,8 +94,12 @@ describe('scripts (I2)', () => {
     expect(SOURCES['../src/client/book-details-step.ts']).toContain(`'${TURNSTILE_URL}'`);
   });
 
-  it('pages link directly only to the font stylesheet (host site URL comes from config)', () => {
-    const hosts = new Set(markupFiles.flatMap((f) => hostsIn(SOURCES[f])));
-    expect([...hosts].sort()).toEqual(['fonts.googleapis.com']);
+  it('guest pages link directly only to the font stylesheet; Telegram Mini App adds only telegram.org', () => {
+    const guestHosts = new Set(
+      markupFiles.filter((f) => f !== TG_MINIAPP_PAGE).flatMap((f) => hostsIn(SOURCES[f])),
+    );
+    expect([...guestHosts].sort()).toEqual(['fonts.googleapis.com']);
+    const miniAppHosts = new Set(hostsIn(SOURCES[TG_MINIAPP_PAGE]));
+    expect([...miniAppHosts].sort()).toEqual(['fonts.googleapis.com', 'telegram.org']);
   });
 });

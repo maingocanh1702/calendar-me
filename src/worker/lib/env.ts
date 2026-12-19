@@ -14,6 +14,8 @@ export interface Env {
   GOOGLE_REFRESH_TOKEN?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
+  /** Optional owner Telegram user ID when TELEGRAM_CHAT_ID is a supergroup (defaults to TELEGRAM_CHAT_ID). */
+  TELEGRAM_OWNER_ID?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   RESEND_API_KEY?: string;
   TURNSTILE_SECRET?: string;

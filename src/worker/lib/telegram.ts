@@ -447,35 +447,65 @@ const shortPickerDay = (date: string, offset: number): string => {
   return shortLabel;
 };
 
-/** Inline Control Hub 2-column mobile-first keyboard attached to `/status` and `/start` (DD-46, DD-49, DD-50). */
-export function statusHubKeyboard(paused: boolean, badges?: StatusHubBadges) {
+/**
+ * Builds the HTTPS Telegram Mini App calendar URL for `web_app` inline buttons.
+ * Telegram Bot API requires `web_app.url` to use `https://`; returns null for non-HTTPS local URLs.
+ */
+export function timelineWebAppUrl(siteUrl?: string): string | null {
+  const raw = siteUrl?.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return null;
+    return `${u.origin}/tg/calendar`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the Mini App `web_app` URL ONLY when `env.TELEGRAM_CHAT_ID` targets a private user chat
+ * (positive integer ID). Telegram Bot API rejects `web_app` inline buttons in groups/supergroups
+ * (negative chat IDs) with `400 BUTTON_TYPE_INVALID`.
+ */
+export function timelineWebAppUrlForChat(env: Pick<Env, 'SITE_URL' | 'TELEGRAM_CHAT_ID'>): string | null {
+  const chatId = env.TELEGRAM_CHAT_ID?.trim() ?? '';
+  if (!/^[1-9]\d*$/.test(chatId)) return null;
+  return timelineWebAppUrl(env.SITE_URL);
+}
+
+/** Inline Control Hub 2-column mobile-first keyboard attached to `/status` and `/start`. */
+export function statusHubKeyboard(paused: boolean, badges?: StatusHubBadges, webAppUrl?: string | null) {
   const pending = badges?.pendingCount ?? 0;
   const confirmed = badges?.confirmedCount ?? 0;
   const upcomingLabel =
     pending > 0 ? `📅 Upcoming · ${pending}⏳` : confirmed > 0 ? `📅 Upcoming (${confirmed})` : '📅 Upcoming';
   const noticeLabel = badges?.noticeHours ? `⏱ Notice · ${badges.noticeHours}h` : '⏱ Notice';
   const capLabel = badges?.dailyCap ? `📊 Cap · ${badges.dailyCap}/d` : '📊 Daily cap';
-  return {
-    inline_keyboard: [
-      [
-        { text: upcomingLabel, callback_data: 'hub:up' },
-        { text: '⛔ Block busy', callback_data: 'b:d:0' },
-      ],
-      [
-        { text: noticeLabel, callback_data: 'hub:notice' },
-        { text: capLabel, callback_data: 'hub:cap' },
-      ],
-      [
-        { text: '🔗 New link', callback_data: 'hub:link' },
-        { text: '🗓 Open slots', callback_data: 'hub:slots' },
-      ],
-      [
-        paused ? { text: '▶️ Resume', callback_data: 'p:0' } : { text: '⏸ Pause', callback_data: 'hub:pause' },
-        { text: '🔄 Sync Cal', callback_data: 'hub:sync' },
-      ],
-      [{ text: '⚙️ More tools & settings ▾', callback_data: 'hub:more' }],
+  const rows: InlineButton[][] = [];
+  if (webAppUrl && webAppUrl.startsWith('https://')) {
+    rows.push([{ text: '📅 Open visual timeline', web_app: { url: webAppUrl } }]);
+  }
+  rows.push(
+    [
+      { text: upcomingLabel, callback_data: 'hub:up' },
+      { text: '⛔ Block busy', callback_data: 'b:d:0' },
     ],
-  };
+    [
+      { text: noticeLabel, callback_data: 'hub:notice' },
+      { text: capLabel, callback_data: 'hub:cap' },
+    ],
+    [
+      { text: '🔗 New link', callback_data: 'hub:link' },
+      { text: '🗓 Open slots', callback_data: 'hub:slots' },
+    ],
+    [
+      paused ? { text: '▶️ Resume', callback_data: 'p:0' } : { text: '⏸ Pause', callback_data: 'hub:pause' },
+      { text: '🔄 Sync Cal', callback_data: 'hub:sync' },
+    ],
+    [{ text: '⚙️ More tools & settings ▾', callback_data: 'hub:more' }],
+  );
+  return { inline_keyboard: rows };
 }
 
 /** Secondary Ops & Settings Control Hub screen edited in place from `More` (2-column mobile grid; DD-49, DD-50). */
@@ -1358,7 +1388,10 @@ export function activeLinksMessage(links: readonly InviteLinkRow[], siteUrl: str
 
 // ---- /busy interactive picker & list builders (DD-45, Phase 6; plain text only, every callback_data <= 64 bytes) ----
 
-type InlineButton = { text: string; callback_data: string } | { text: string; url: string };
+export type InlineButton =
+  | { text: string; callback_data: string }
+  | { text: string; url: string }
+  | { text: string; web_app: { url: string } };
 
 const BUSY_DURATION_OPTIONS: ReadonlyArray<{ mins: number; label: string }> = [
   { mins: 30, label: '30m' },
@@ -1388,7 +1421,13 @@ function formatOverlapWarning(overlaps: readonly OverlapBooking[]): string {
   return lines.join('\n');
 }
 
-export function busyDatePickerMessage(today: string, page: number, activeCount: number | null, opId: string) {
+export function busyDatePickerMessage(
+  today: string,
+  page: number,
+  activeCount: number | null,
+  opId: string,
+  webAppUrl?: string | null,
+) {
   const p = Math.max(0, Math.min(BUSY_MAX_PAGE, page));
   const startOffset = p * BUSY_DAYS_PER_PAGE;
   const endOffset = Math.min(BUSY_MAX_DAY_OFFSET, startOffset + BUSY_DAYS_PER_PAGE - 1);
@@ -1400,6 +1439,9 @@ export function busyDatePickerMessage(today: string, page: number, activeCount: 
     dayButtons.push({ text, callback_data: `b:dt:${date}:${opId}` });
   }
   const rows: InlineButton[][] = [];
+  if (webAppUrl && webAppUrl.startsWith('https://')) {
+    rows.push([{ text: '📅 Open visual timeline', web_app: { url: webAppUrl } }]);
+  }
   for (let i = 0; i < dayButtons.length; i += 2) rows.push(dayButtons.slice(i, i + 2));
   const nav: InlineButton[] = [];
   if (p > 0) nav.push({ text: '← Prev', callback_data: `b:d:${p - 1}:${opId}` });
@@ -2025,7 +2067,7 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
       await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         text,
-        reply_markup: statusHubKeyboard(paused, badges),
+        reply_markup: statusHubKeyboard(paused, badges, timelineWebAppUrlForChat(env)),
         ...NO_PREVIEW,
         ...replyParams(replyTo),
       });
@@ -2036,7 +2078,7 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
         chat_id: env.TELEGRAM_CHAT_ID,
         message_id: messageId,
         text,
-        reply_markup: statusHubKeyboard(paused, badges),
+        reply_markup: statusHubKeyboard(paused, badges, timelineWebAppUrlForChat(env)),
         ...NO_PREVIEW,
       });
     },
@@ -2276,7 +2318,7 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
     },
     async sendBusyDatePicker(env, today, page, activeCount, opId, replyTo) {
       if (!ready(env)) return null;
-      const msg = busyDatePickerMessage(today, page, activeCount, opId);
+      const msg = busyDatePickerMessage(today, page, activeCount, opId, timelineWebAppUrlForChat(env));
       const sent = (await api(env, 'sendMessage', {
         chat_id: env.TELEGRAM_CHAT_ID,
         ...msg,
@@ -2287,7 +2329,7 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
     },
     async editBusyDatePicker(env, messageId, today, page, activeCount, opId) {
       if (!ready(env)) return;
-      const msg = busyDatePickerMessage(today, page, activeCount, opId);
+      const msg = busyDatePickerMessage(today, page, activeCount, opId, timelineWebAppUrlForChat(env));
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
     async editBusyStartPicker(env, messageId, date, nowMs, opId, calendarBusy, showAll) {

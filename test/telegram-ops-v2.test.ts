@@ -43,7 +43,7 @@ import { registerTelegramCommands, TELEGRAM_COMMANDS } from '../scripts/telegram
 type Worker = (typeof import('../src/worker/index'))['default'];
 type Json = Record<string, unknown>;
 type Call = { url: string; method: string; body: string };
-type InlineBtn = { text: string; callback_data?: string; url?: string };
+type InlineBtn = { text: string; callback_data?: string; url?: string; web_app?: { url: string } };
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -284,9 +284,10 @@ describe('Package A: Tabbed Hub, Booking Detail View, On-Demand Sync & ScopeChat
     expect(String(hubMsg.text)).toContain('Next call:');
     expect(String(hubMsg.text)).toContain('Deep focus work');
     expect(String(hubMsg.text)).toContain('⚙️ Settings');
-    expect(kbOf(hubMsg)[0][0].text).toBe('📅 Upcoming · 1⏳');
-    expect(kbOf(hubMsg)[1][0].text).toBe('⏱ Notice · 24h');
-    expect(kbOf(hubMsg)[1][1].text).toBe('📊 Cap · 3/d');
+    expect(kbOf(hubMsg)[0][0]).toEqual({ text: '📅 Open visual timeline', web_app: { url: `${SITE}/tg/calendar` } });
+    expect(kbOf(hubMsg)[1][0].text).toBe('📅 Upcoming · 1⏳');
+    expect(kbOf(hubMsg)[2][0].text).toBe('⏱ Notice · 24h');
+    expect(kbOf(hubMsg)[2][1].text).toBe('📊 Cap · 3/d');
     expect(allCallbacks(kbOf(hubMsg))).toEqual([
       'hub:up',
       'b:d:0',

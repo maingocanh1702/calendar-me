@@ -7,9 +7,17 @@ import { handleInviteGet } from './routes/invite';
 import { handleRescheduleGet, handleReschedulePost, handleRescheduleSlots } from './routes/reschedule';
 import { handleSlots } from './routes/slots';
 import { handleTelegram } from './routes/telegram';
+import {
+  handleTgBookingApprove,
+  handleTgBookingDecline,
+  handleTgBusyCreate,
+  handleTgBusyDelete,
+  handleTgDayGet,
+} from './routes/tg-webapp';
 import { runCron } from './scheduled';
 
 const NO_FRAME_PREFIXES = ['/cancel', '/reschedule', '/invite'];
+const TG_WEBAPP_PREFIXES = ['/tg/calendar'];
 
 /**
  * Clickjacking policy for asset responses reaching the Worker fallback.
@@ -21,6 +29,10 @@ export function assetFrameCsp(pathname: string): string {
   const normalized = pathname.replace(/\/+$/, '') || '/';
   const blocked = NO_FRAME_PREFIXES.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`));
   if (blocked) return "frame-ancestors 'none'";
+  const tgWebApp = TG_WEBAPP_PREFIXES.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`));
+  if (tgWebApp) {
+    return "frame-ancestors 'self' https://web.telegram.org https://webk.telegram.org https://webz.telegram.org";
+  }
   const origins = EMBED_ALLOWED_ORIGINS.filter(Boolean);
   return origins.length ? `frame-ancestors 'self' ${origins.join(' ')}` : "frame-ancestors 'self'";
 }
@@ -52,6 +64,34 @@ export default {
       if (request.method === 'GET' && pathname === '/api/reschedule') return await handleRescheduleGet(request, env);
       if (request.method === 'GET' && pathname === '/api/reschedule/slots') return await handleRescheduleSlots(request, env);
       if (request.method === 'POST' && pathname === '/api/reschedule') return await handleReschedulePost(request, env);
+      if (request.method === 'GET' && pathname === '/api/tg/day') return await handleTgDayGet(request, env);
+      if (request.method === 'POST' && pathname === '/api/tg/busy') return await handleTgBusyCreate(request, env, ctx);
+      if (request.method === 'DELETE' && pathname.startsWith('/api/tg/busy/')) {
+        const rawSegment = pathname.slice('/api/tg/busy/'.length);
+        if (rawSegment && !rawSegment.includes('/')) {
+          let publicId = rawSegment;
+          try {
+            publicId = decodeURIComponent(rawSegment);
+          } catch {
+            // Leave rawSegment so handleTgBusyDelete enforces auth first, then rejects invalid_id (400).
+          }
+          return await handleTgBusyDelete(request, env, publicId, ctx);
+        }
+      }
+      if (request.method === 'POST' && pathname.startsWith('/api/tg/bookings/')) {
+        const rest = pathname.slice('/api/tg/bookings/'.length);
+        const parts = rest.split('/');
+        if (parts.length === 2 && parts[0] && (parts[1] === 'approve' || parts[1] === 'decline')) {
+          let publicId = parts[0];
+          try {
+            publicId = decodeURIComponent(parts[0]);
+          } catch {
+            // Leave raw segment so handler enforces auth first, then rejects invalid_id (400).
+          }
+          if (parts[1] === 'approve') return await handleTgBookingApprove(request, env, publicId, ctx);
+          return await handleTgBookingDecline(request, env, publicId, ctx);
+        }
+      }
     } catch (error) {
       console.error(`${request.method} ${pathname} failed (${errorName(error)})`);
       return json({ error: 'server', message: 'Something went wrong. Please try again.' }, 500);

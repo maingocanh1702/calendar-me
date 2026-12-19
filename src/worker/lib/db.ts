@@ -94,6 +94,52 @@ export async function activeRowsBetween(
   return results;
 }
 
+/**
+ * Full `BookingRow` rows overlapping `[fromMs, toMs)` that are confirmed or still-unexpired pending,
+ * ordered chronologically (used by the owner-only Telegram Mini App day timeline).
+ */
+export async function activeBookingDetailsBetween(
+  db: D1Database,
+  fromMs: number,
+  toMs: number,
+  nowMs: number,
+): Promise<BookingRow[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM bookings
+        WHERE (status = 'confirmed' OR (status = 'pending' AND expires_at > ?3))
+          AND start_utc < ?1
+          AND end_utc > ?2
+        ORDER BY start_utc ASC, id ASC`,
+    )
+    .bind(toMs, fromMs, nowMs)
+    .all<BookingRow>();
+  return results;
+}
+
+/**
+ * Lightweight confirmed or unexpired-pending booking spans overlapping `[fromMs, toMs)` for the 7-day
+ * Mini App week-strip density dots.
+ */
+export async function activeWeekBookingSummaries(
+  db: D1Database,
+  fromMs: number,
+  toMs: number,
+  nowMs: number,
+): Promise<Array<Pick<BookingRow, 'public_id' | 'status' | 'start_utc' | 'end_utc'>>> {
+  const { results } = await db
+    .prepare(
+      `SELECT public_id, status, start_utc, end_utc FROM bookings
+        WHERE (status = 'confirmed' OR (status = 'pending' AND expires_at > ?3))
+          AND start_utc < ?1
+          AND end_utc > ?2
+        ORDER BY start_utc ASC, id ASC`,
+    )
+    .bind(toMs, fromMs, nowMs)
+    .all<Pick<BookingRow, 'public_id' | 'status' | 'start_utc' | 'end_utc'>>();
+  return results;
+}
+
 // One IP hash is under both rate limits at `now`: fewer rows of any status created after each window start (the start
 // itself excluded, as comments) than the window's limit. One fragment for the pre-check and recheck (R5 steps 9 and 12)
 // and insert guard d (R8); the arguments are the SQL placeholders.
