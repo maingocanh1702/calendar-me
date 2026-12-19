@@ -20,10 +20,17 @@ import { noticeText, replyWindowText } from '../../data/reply-window';
 import {
   addCalendarDays,
   BUSY_WEEKDAY_LABELS,
+  clipAndMergeDayBusy,
   formatBusyDuration,
   formatBusyMinutes,
   formatBusySummaryLine,
+  formatDayBusyRanges,
+  hasIntervalOverlap,
   isoWeekdayOf,
+  isRangeFullyCovered,
+  nextBusyStartMinAfter,
+  type BusyInterval,
+  type DayCalendarBusy,
 } from './busy-rules';
 import {
   guestPastBookingSummary,
@@ -225,9 +232,25 @@ export interface Telegram {
     opId: string,
   ): Promise<void>;
   /** Edits a message in place to the `/busy` start-time grid for `date` bound to `opId` (DD-45). Best effort. */
-  editBusyStartPicker(env: Env, messageId: number, date: string, nowMs: number, opId: string): Promise<void>;
+  editBusyStartPicker(
+    env: Env,
+    messageId: number,
+    date: string,
+    nowMs: number,
+    opId: string,
+    calendarBusy?: DayCalendarBusy,
+    showAll?: boolean,
+  ): Promise<void>;
   /** Edits a message in place to the `/busy` duration picker for `(date, startMin)` bound to `opId` (DD-45). Best effort. */
-  editBusyDurationPicker(env: Env, messageId: number, date: string, startMin: number, nowMs: number, opId: string): Promise<void>;
+  editBusyDurationPicker(
+    env: Env,
+    messageId: number,
+    date: string,
+    startMin: number,
+    nowMs: number,
+    opId: string,
+    calendarBusy?: DayCalendarBusy,
+  ): Promise<void>;
   /** Edits a message in place to Step 4 Review of a `/busy` draft (DD-45). Best effort. */
   editBusyReview(
     env: Env,
@@ -236,6 +259,7 @@ export interface Telegram {
     overlaps: readonly OverlapBooking[],
     adjustedNote?: string,
     overlapCheckFailed?: boolean,
+    calendarOverlaps?: readonly BusyInterval[],
   ): Promise<void>;
   /** Edits a message in place to the `/busy` Repeat presets menu (DD-45). Best effort. */
   editBusyRepeatMenu(env: Env, messageId: number, draft: BusyDraftRow): Promise<void>;
@@ -1390,16 +1414,38 @@ export function busyDatePickerMessage(today: string, page: number, activeCount: 
   return { text, reply_markup: { inline_keyboard: rows } };
 }
 
-export function busyStartPickerMessage(date: string, nowMs: number, opId: string) {
+export function busyStartPickerMessage(
+  date: string,
+  nowMs: number,
+  opId: string,
+  calendarBusy?: DayCalendarBusy,
+  showAll = false,
+) {
+  const mergedBusy = calendarBusy && !calendarBusy.unavailable ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
   const timeButtons: InlineButton[] = [];
+  let hiddenBusyCount = 0;
   for (let m = OPEN_START_MIN; m <= OPEN_END_MIN - START_STEP_MIN; m += START_STEP_MIN) {
-    if (hostTimeToMs(date, m) <= nowMs) continue;
+    const slotStart = hostTimeToMs(date, m);
+    if (slotStart <= nowMs) continue;
+    const slotEnd = hostTimeToMs(date, m + START_STEP_MIN);
+    const alreadyBusy = mergedBusy.length > 0 && isRangeFullyCovered(slotStart, slotEnd, mergedBusy);
+    if (alreadyBusy) {
+      hiddenBusyCount += 1;
+      if (!showAll) continue;
+      timeButtons.push({ text: `·${formatBusyMinutes(m)}`, callback_data: `b:s:${date}:${m}:${opId}` });
+      continue;
+    }
     timeButtons.push({ text: formatBusyMinutes(m), callback_data: `b:s:${date}:${m}:${opId}` });
   }
   const rows: InlineButton[][] = [];
   for (let i = 0; i < timeButtons.length; i += 4) rows.push(timeButtons.slice(i, i + 4));
   const canFullDay = hostTimeToMs(date, OPEN_END_MIN) > nowMs;
-  if (canFullDay) {
+  const remainingOpenStart = Math.max(hostTimeToMs(date, OPEN_START_MIN), nowMs);
+  const fullDayAlreadyBusy =
+    hiddenBusyCount > 0 &&
+    (timeButtons.length === 0 ||
+      (mergedBusy.length > 0 && isRangeFullyCovered(remainingOpenStart, hostTimeToMs(date, OPEN_END_MIN), mergedBusy)));
+  if (canFullDay && (showAll || !fullDayAlreadyBusy)) {
     rows.push([
       {
         text: `Full day (${formatBusyMinutes(OPEN_START_MIN)}–${formatBusyMinutes(OPEN_END_MIN)})`,
@@ -1407,45 +1453,108 @@ export function busyStartPickerMessage(date: string, nowMs: number, opId: string
       },
     ]);
   }
+  if (hiddenBusyCount > 0) {
+    rows.push([
+      showAll
+        ? { text: 'Free times only', callback_data: `b:dt:${date}:${opId}` }
+        : { text: 'Show all times (incl. busy)', callback_data: `b:dta:${date}:${opId}` },
+    ]);
+  }
   rows.push([
     { text: '← Dates', callback_data: `b:d:0:${opId}` },
     { text: 'Cancel', callback_data: `b:x:${opId}` },
   ]);
   const header = `Block busy time · Step 2 of 4: Start time on ${formatHostDayLabel(date)} (${HOST_TIME_ZONE_LABEL})`;
-  const text =
-    timeButtons.length > 0
-      ? header
-      : `${header}\n\nNo open-hour start times left on this date. Pick another date or type /busy HH:MM-HH:MM.`;
-  return { text, reply_markup: { inline_keyboard: rows } };
+  const lines: string[] = [header];
+  if (calendarBusy?.unavailable) {
+    lines.push('', '⚠️ Couldn’t load Google Calendar busy times — showing all open times.');
+  } else if (mergedBusy.length > 0) {
+    lines.push('', `📅 Busy on Calendar: ${formatDayBusyRanges(date, mergedBusy)}`);
+    if (hiddenBusyCount > 0) {
+      lines.push(
+        showAll
+          ? 'Showing all times (· = already busy on Calendar).'
+          : timeButtons.length > 0
+            ? 'Showing free times only.'
+            : 'All remaining open hours are already busy on Google Calendar. Tap "Show all times" if you still want to add a recurring or overlapping block.',
+      );
+    }
+  } else if (calendarBusy !== undefined) {
+    lines.push('', '📅 Google Calendar: free all day');
+  }
+  if (timeButtons.length === 0 && hiddenBusyCount === 0) {
+    lines.push('', 'No open-hour start times left on this date. Pick another date or type /busy HH:MM-HH:MM.');
+  }
+  return { text: lines.join('\n'), reply_markup: { inline_keyboard: rows } };
 }
 
-export function busyDurationPickerMessage(date: string, startMin: number, nowMs: number, opId: string) {
+export function busyDurationPickerMessage(
+  date: string,
+  startMin: number,
+  nowMs: number,
+  opId: string,
+  calendarBusy?: DayCalendarBusy,
+) {
+  const mergedBusy = calendarBusy && !calendarBusy.unavailable ? clipAndMergeDayBusy(date, calendarBusy.intervals) : [];
+  const startMs = hostTimeToMs(date, startMin);
   const buttons: InlineButton[] = [];
   const usedEnds = new Set<number>();
+  let anyOverlap = false;
   for (const opt of BUSY_DURATION_OPTIONS) {
     const endMin = startMin + opt.mins;
     if (endMin > 24 * 60) continue;
-    if (hostTimeToMs(date, endMin) <= nowMs) continue;
+    const endMs = hostTimeToMs(date, endMin);
+    if (endMs <= nowMs) continue;
     usedEnds.add(endMin);
+    const overlaps = mergedBusy.length > 0 && hasIntervalOverlap(startMs, endMs, mergedBusy);
+    if (overlaps) anyOverlap = true;
     buttons.push({
-      text: `${opt.label} (→ ${formatBusyMinutes(endMin)})`,
+      text: overlaps ? `${opt.label} (→ ${formatBusyMinutes(endMin)}) ⚠️` : `${opt.label} (→ ${formatBusyMinutes(endMin)})`,
       callback_data: `b:e:${date}:${startMin}:${endMin}:${opId}`,
-    });
-  }
-  if (startMin < OPEN_END_MIN && !usedEnds.has(OPEN_END_MIN) && hostTimeToMs(date, OPEN_END_MIN) > nowMs) {
-    buttons.push({
-      text: `Until ${formatBusyMinutes(OPEN_END_MIN)}`,
-      callback_data: `b:e:${date}:${startMin}:${OPEN_END_MIN}:${opId}`,
     });
   }
   const rows: InlineButton[][] = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  const nextBusyMin = mergedBusy.length > 0 ? nextBusyStartMinAfter(date, startMin, mergedBusy) : null;
+  if (
+    nextBusyMin !== null &&
+    nextBusyMin < OPEN_END_MIN &&
+    !usedEnds.has(nextBusyMin) &&
+    hostTimeToMs(date, nextBusyMin) > nowMs
+  ) {
+    usedEnds.add(nextBusyMin);
+    rows.push([
+      {
+        text: `Until ${formatBusyMinutes(nextBusyMin)} (next busy)`,
+        callback_data: `b:e:${date}:${startMin}:${nextBusyMin}:${opId}`,
+      },
+    ]);
+  }
+  if (startMin < OPEN_END_MIN && !usedEnds.has(OPEN_END_MIN) && hostTimeToMs(date, OPEN_END_MIN) > nowMs) {
+    const untilOverlaps = mergedBusy.length > 0 && hasIntervalOverlap(startMs, hostTimeToMs(date, OPEN_END_MIN), mergedBusy);
+    if (untilOverlaps) anyOverlap = true;
+    rows.push([
+      {
+        text: untilOverlaps ? `Until ${formatBusyMinutes(OPEN_END_MIN)} ⚠️` : `Until ${formatBusyMinutes(OPEN_END_MIN)}`,
+        callback_data: `b:e:${date}:${startMin}:${OPEN_END_MIN}:${opId}`,
+      },
+    ]);
+  }
   rows.push([
     { text: '← Start time', callback_data: `b:dt:${date}:${opId}` },
     { text: 'Cancel', callback_data: `b:x:${opId}` },
   ]);
-  const text = `Block busy time · Step 3 of 4: Duration on ${formatHostDayLabel(date)} from ${formatBusyMinutes(startMin)} (${HOST_TIME_ZONE_LABEL})`;
-  return { text, reply_markup: { inline_keyboard: rows } };
+  const header = `Block busy time · Step 3 of 4: Duration on ${formatHostDayLabel(date)} from ${formatBusyMinutes(startMin)} (${HOST_TIME_ZONE_LABEL})`;
+  const lines: string[] = [header];
+  if (calendarBusy?.unavailable) {
+    lines.push('', '⚠️ Couldn’t load Google Calendar busy times.');
+  } else if (mergedBusy.length > 0) {
+    lines.push('', `📅 Busy on Calendar: ${formatDayBusyRanges(date, mergedBusy)}`);
+    if (anyOverlap) lines.push('(⚠️ = overlaps existing Calendar busy time)');
+  } else if (calendarBusy !== undefined) {
+    lines.push('', '📅 Google Calendar: free all day');
+  }
+  return { text: lines.join('\n'), reply_markup: { inline_keyboard: rows } };
 }
 
 export function busyReviewMessage(
@@ -1453,8 +1562,11 @@ export function busyReviewMessage(
   overlaps: readonly OverlapBooking[],
   adjustedNote?: string,
   overlapCheckFailed = false,
+  calendarOverlaps: readonly BusyInterval[] = [],
 ) {
   const day = hostSlot(draft).day;
+  const occDate = formatInZone(draft.start_utc, HOST_TIME_ZONE).slice(0, 10);
+  const mergedCalOverlaps = calendarOverlaps.length > 0 ? clipAndMergeDayBusy(occDate, calendarOverlaps) : [];
   const times = `${formatBusyMinutes(draft.start_min)}–${formatBusyMinutes(draft.end_min)}`;
   const dur = formatBusyDuration(draft.start_utc, draft.end_utc);
   const repeatText = draft.recurrence_label ?? 'Once (no repeat)';
@@ -1466,6 +1578,9 @@ export function busyReviewMessage(
       ...(adjustedNote ? [`Note: ${adjustedNote}`] : []),
     ].join('\n'),
   ];
+  if (mergedCalOverlaps.length > 0) {
+    blocks.push(`📅 Calendar already busy on ${day}: ${formatDayBusyRanges(occDate, mergedCalOverlaps)}`);
+  }
   if (overlapCheckFailed) {
     blocks.push('Warning: could not verify overlapping bookings right now.');
   } else {
@@ -2156,19 +2271,19 @@ function client(api: BotApi, ready: (env: Env) => boolean): Telegram {
       const msg = busyDatePickerMessage(today, page, activeCount, opId);
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
-    async editBusyStartPicker(env, messageId, date, nowMs, opId) {
+    async editBusyStartPicker(env, messageId, date, nowMs, opId, calendarBusy, showAll) {
       if (!ready(env)) return;
-      const msg = busyStartPickerMessage(date, nowMs, opId);
+      const msg = busyStartPickerMessage(date, nowMs, opId, calendarBusy, showAll);
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
-    async editBusyDurationPicker(env, messageId, date, startMin, nowMs, opId) {
+    async editBusyDurationPicker(env, messageId, date, startMin, nowMs, opId, calendarBusy) {
       if (!ready(env)) return;
-      const msg = busyDurationPickerMessage(date, startMin, nowMs, opId);
+      const msg = busyDurationPickerMessage(date, startMin, nowMs, opId, calendarBusy);
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
-    async editBusyReview(env, messageId, draft, overlaps, adjustedNote, overlapCheckFailed) {
+    async editBusyReview(env, messageId, draft, overlaps, adjustedNote, overlapCheckFailed, calendarOverlaps) {
       if (!ready(env)) return;
-      const msg = busyReviewMessage(draft, overlaps, adjustedNote, overlapCheckFailed);
+      const msg = busyReviewMessage(draft, overlaps, adjustedNote, overlapCheckFailed, calendarOverlaps);
       await api(env, 'editMessageText', { chat_id: env.TELEGRAM_CHAT_ID, message_id: messageId, ...msg, ...NO_PREVIEW });
     },
     async editBusyRepeatMenu(env, messageId, draft) {

@@ -856,3 +856,98 @@ export function formatBusySummaryLine(block: {
   const repeat = block.recurrence_label ? ` (${block.recurrence_label})` : '';
   return `${day} · ${times}${repeat} — ${block.title}`;
 }
+
+// ---- Google Calendar day-busy helpers for /busy picker ----
+
+export interface BusyInterval {
+  start: number;
+  end: number;
+}
+
+export interface DayCalendarBusy {
+  /** Busy intervals for a host date (clipped & merged internally by pickers if raw). */
+  intervals: readonly BusyInterval[];
+  /** True when Google Calendar `freeBusy` failed so the picker fails open with a warning. */
+  unavailable?: boolean;
+}
+
+/** Clips `raw` UTC intervals to `[00:00, 24:00]` of host `date`, sorts ascending, and merges touching/overlapping spans. */
+export function clipAndMergeDayBusy(date: string, raw: readonly BusyInterval[]): BusyInterval[] {
+  const dayStart = hostTimeToMs(date, 0);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  const clipped: BusyInterval[] = [];
+  for (const item of raw) {
+    if (!Number.isFinite(item.start) || !Number.isFinite(item.end) || item.end <= item.start) continue;
+    const start = Math.max(dayStart, item.start);
+    const end = Math.min(dayEnd, item.end);
+    if (end > start) clipped.push({ start, end });
+  }
+  clipped.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: BusyInterval[] = [];
+  for (const cur of clipped) {
+    const last = merged[merged.length - 1];
+    if (last && cur.start <= last.end) {
+      if (cur.end > last.end) last.end = cur.end;
+    } else {
+      merged.push({ start: cur.start, end: cur.end });
+    }
+  }
+  return merged;
+}
+
+/** True when `[startMs, endMs)` is 100% covered by a single interval in a merged, disjoint busy list. */
+export function isRangeFullyCovered(startMs: number, endMs: number, merged: readonly BusyInterval[]): boolean {
+  if (endMs <= startMs) return false;
+  return merged.some((b) => b.start <= startMs && b.end >= endMs);
+}
+
+/** True when `[startMs, endMs)` overlaps any interval in `merged`. */
+export function hasIntervalOverlap(startMs: number, endMs: number, merged: readonly BusyInterval[]): boolean {
+  if (endMs <= startMs) return false;
+  return merged.some((b) => b.start < endMs && b.end > startMs);
+}
+
+/** Returns intervals in `merged` that overlap `[startMs, endMs)`. */
+export function overlappingIntervals(startMs: number, endMs: number, merged: readonly BusyInterval[]): BusyInterval[] {
+  if (endMs <= startMs) return [];
+  return merged.filter((b) => b.start < endMs && b.end > startMs);
+}
+
+/**
+ * Finds the next busy interval starting strictly after `startMin` on host `date` (returns integer minute-of-day,
+ * or null if `startMin` itself already falls inside a busy interval or no later busy interval starts on `date`).
+ */
+export function nextBusyStartMinAfter(date: string, startMin: number, merged: readonly BusyInterval[]): number | null {
+  const startMs = hostTimeToMs(date, startMin);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  if (merged.some((b) => b.start <= startMs && b.end > startMs)) return null;
+  for (const b of merged) {
+    if (b.start <= startMs) continue;
+    if (b.start >= dayEnd) return null;
+    const hhmm = formatInZone(b.start, HOST_TIME_ZONE).slice(11);
+    const min = Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+    if (min > startMin && min < 24 * 60 && hostTimeToMs(date, min) > startMs && hostTimeToMs(date, min) <= b.start) {
+      return min;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** Formats merged host-day busy intervals into a compact plain-text list (e.g. '09:00–10:30, 14:00–15:30'). */
+export function formatDayBusyRanges(date: string, merged: readonly BusyInterval[], maxShown = 8): string {
+  if (merged.length === 0) return '';
+  const dayStart = hostTimeToMs(date, 0);
+  const dayEnd = hostTimeToMs(date, 24 * 60);
+  if (merged.length === 1 && merged[0].start <= dayStart && merged[0].end >= dayEnd) {
+    return 'All day (00:00–24:00)';
+  }
+  const fmtStart = (ms: number) => (ms <= dayStart ? '00:00' : formatInZone(ms, HOST_TIME_ZONE).slice(11));
+  const fmtEnd = (ms: number) => {
+    const ceilMs = Math.min(dayEnd, Math.ceil(ms / MINUTE_MS) * MINUTE_MS);
+    return ceilMs >= dayEnd ? '24:00' : formatInZone(ceilMs, HOST_TIME_ZONE).slice(11);
+  };
+  const shown = merged.slice(0, maxShown).map((b) => `${fmtStart(b.start)}–${fmtEnd(b.end)}`);
+  const extra = merged.length - shown.length;
+  return extra > 0 ? `${shown.join(', ')} (+${extra} more)` : shown.join(', ');
+}

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.3.2] - 2026-12-19
+
+### Added
+
+- **Live Google Calendar `freeBusy` Sync in `/busy` Interactive Picker:**
+  - **Step 2 (Start time):** Queries live Google Calendar `freeBusy` across all `GOOGLE_CALENDAR_IDS` (and `dev/fake-busy.json` + active D1 `busy_blocks` in `DEV_MODE`) with a 4 s fail-open timeout, displays merged `📅 Busy on Calendar: ...` ranges (or `📅 Google Calendar: free all day`), hides 30-min start ticks already 100% covered on Calendar by default (and hides `Full day` when all remaining open slots are busy), and adds a `Show all times (incl. busy)` ↔ `Free times only` toggle (`·HH:MM` markers) so recurring or overlapping blocks stay 1 tap away.
+  - **Step 3 (Duration):** Marks durations overlapping existing Calendar busy times with `⚠️` (mobile-safe ≤ 17 chars) and offers a full-width `Until HH:MM (next busy)` quick-pick shortcut when the next Calendar event starts before open-hours close on a boundary not already in the 30-min grid.
+  - **Step 4 (Review):** Checks `freeBusy` in parallel with D1 booking overlaps on the actual first-occurrence date (tracking weekend-to-Monday Repeat shifts) and shows a non-blocking `📅 Calendar already busy on ...` line.
+  - **Revision-Fenced Concurrency:** Allocates monotonic revision tokens on `busy_picker_ops.next_revision` across Steps 1–3 (`advanceBusyPickerNav`) and checks draft step/revision in Step 4 so in-flight `freeBusy` calls can never overwrite concurrent `Cancel`, `Save`, or newer taps.
+  - Added 8 unit/integration tests (`BR29`–`BR31`, `TB43`–`TB47`) and mobile width coverage in `V2-17`, expanding the suite to **39 test files / 1,323 tests**.
+
 ## [v2.3.1] - 2026-12-19
 
 ### Changed

@@ -2062,6 +2062,51 @@ export async function moveBusyDraftToNavStep(
   return row !== null;
 }
 
+/**
+ * Moves any live picker draft to a navigation step (`date`, `start`, `duration`) AND atomically advances
+ * `busy_picker_ops.next_revision` in one batch, returning the allocated revision token (or `null` if the op
+ * is no longer open). Enables exact revision fencing across Steps 1–3 even before the first `busy_drafts`
+ * row is created.
+ */
+export async function advanceBusyPickerNav(
+  db: D1Database,
+  opId: string,
+  tgMessageId: number,
+  step: 'date' | 'start' | 'duration',
+  nowMs: number,
+  expiresAt?: number,
+): Promise<number | null> {
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE busy_drafts
+            SET step = ?1,
+                revision = revision + 1,
+                claimed_at = NULL,
+                expires_at = CASE WHEN ?3 IS NOT NULL AND ?3 > expires_at THEN ?3 ELSE expires_at END
+          WHERE tg_message_id = ?2 AND step NOT IN ('saving', 'cancelling', 'saved', 'cancelled')`,
+      )
+      .bind(step, tgMessageId, expiresAt ?? null),
+    db
+      .prepare(
+        `UPDATE busy_picker_ops
+            SET next_revision = MAX(
+                  next_revision + 1,
+                  COALESCE((SELECT revision + 1 FROM busy_drafts WHERE tg_message_id = ?2 AND op_id = ?1), next_revision + 1)
+                )
+          WHERE op_id = ?1
+            AND status = 'open'
+            AND expires_at > ?3
+            AND (tg_message_id IS NULL OR tg_message_id = ?2)
+         RETURNING next_revision`,
+      )
+      .bind(opId, tgMessageId, nowMs),
+  ]);
+  const rows = (results[1]?.results ?? []) as Array<{ next_revision?: unknown }>;
+  const rev = rows[0]?.next_revision;
+  return typeof rev === 'number' && Number.isSafeInteger(rev) ? rev : null;
+}
+
 /** Reads an ephemeral `/busy` draft by its Telegram message id, or null. */
 export const busyDraftByMessage = (db: D1Database, tgMessageId: number) =>
   db.prepare('SELECT * FROM busy_drafts WHERE tg_message_id = ?').bind(tgMessageId).first<BusyDraftRow>();

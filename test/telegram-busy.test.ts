@@ -6,7 +6,7 @@
 import { applyD1Migrations, createExecutionContext, createScheduledController, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { HOST_TIME_ZONE, RETENTION_MS } from '../src/data/meet';
+import { HOST_TIME_ZONE, HOST_TIME_ZONE_LABEL, RETENTION_MS } from '../src/data/meet';
 import { BUSY_DRAFT_TTL_MS } from '../src/worker/lib/busy-rules';
 import type { BusyBlockRow, BusyDraftRow } from '../src/worker/lib/db';
 import type { Env } from '../src/worker/lib/env';
@@ -2147,5 +2147,218 @@ describe('Telegram /busy end-to-end & edge cases', () => {
     expect(busyInserts()).toEqual([]);
     expect(await allBlocks()).toEqual([]);
     expect(bot().some((c) => c.method === 'sendMessage' && String(c.text).includes('already passed'))).toBe(true);
+  });
+
+  it('TB43 Step 2 & Step 3 sync live Google Calendar freeBusy (multi-calendar): hides busy slots, toggles Show all times, flags ⚠️ durations & offers next-busy shortcut', async () => {
+    const multiEnv: Env = { ...PROD, GOOGLE_CALENDAR_IDS: 'primary,work@example.com' };
+    freeBusy = () =>
+      Response.json({
+        calendars: {
+          primary: {
+            busy: [
+              {
+                start: new Date(hostTimeToMs(D, 9 * 60)).toISOString(),
+                end: new Date(hostTimeToMs(D, 10 * 60 + 30)).toISOString(),
+              },
+            ],
+          },
+          'work@example.com': {
+            busy: [
+              {
+                start: new Date(hostTimeToMs(D, 13 * 60 + 45)).toISOString(),
+                end: new Date(hostTimeToMs(D, 15 * 60)).toISOString(),
+              },
+            ],
+          },
+        },
+      });
+
+    calls = [];
+    await hook(press(`b:dt:${D}:${OP}`), { env: multiEnv });
+    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    const step2Btns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
+    expect(step2Btns.map((b) => b.text)).not.toContain('09:00');
+    expect(step2Btns.map((b) => b.text)).not.toContain('10:00');
+    expect(step2Btns.map((b) => b.text)).toContain('10:30');
+    expect(step2Btns.map((b) => b.text)).not.toContain('14:00');
+    expect(step2Btns.map((b) => b.text)).toContain('15:00');
+    expect(step2Btns).toContainEqual({ text: 'Show all times (incl. busy)', callback_data: `b:dta:${D}:${OP}` });
+
+    calls = [];
+    await hook(press(`b:dta:${D}:${OP}`), { env: multiEnv });
+    const allBtns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
+    expect(allBtns.map((b) => b.text)).toContain('·09:00');
+    expect(allBtns.map((b) => b.text)).toContain('·14:00');
+    expect(allBtns).toContainEqual({ text: 'Free times only', callback_data: `b:dt:${D}:${OP}` });
+
+    calls = [];
+    await hook(press(`b:s:${D}:660:${OP}`), { env: multiEnv });
+    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    const step3Btns = ((bot()[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> }).inline_keyboard).flat();
+    expect(step3Btns.map((b) => b.text)).toContain('2.5h (→ 13:30)');
+    expect(step3Btns).toContainEqual({ text: 'Until 13:45 (next busy)', callback_data: `b:e:${D}:660:825:${OP}` });
+    expect(step3Btns.map((b) => b.text)).toContain('3h (→ 14:00) ⚠️');
+    expect(step3Btns.map((b) => b.text)).toContain('Until 17:00 ⚠️');
+
+    calls = [];
+    await hook(press(`b:e:${D}:660:825:${OP}`), { env: multiEnv });
+    expect(bot()[0].text).toContain(`11:00–13:45 ${HOST_TIME_ZONE_LABEL} (2h 45m)`);
+    expect(bot()[0].text).not.toContain('Calendar already busy');
+
+    calls = [];
+    await hook(press(`b:e:${D}:660:870:${OP}`), { env: multiEnv });
+    expect(bot()[0].text).toContain('📅 Calendar already busy on Tue 12 Jan: 13:45–15:00');
+
+    calls = [];
+    await hook(press(`b:back:${OP}:${await revOf()}`), { env: multiEnv });
+    expect(bot()[0].text).toContain('📅 Busy on Calendar: 09:00–10:30, 13:45–15:00');
+    expect(bot().every((b) => !('parse_mode' in b))).toBe(true);
+  });
+
+  it('TB44 Step 2/3 fail open cleanly when Google Calendar freeBusy errors (never blocks /busy)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    freeBusy = () => new Response('upstream error', { status: 500 });
+
+    calls = [];
+    await hook(press(`b:dt:${D}:${OP}`));
+    expect(bot()[0].text).toContain('Step 2 of 4');
+    expect(bot()[0].text).toContain('Couldn’t load Google Calendar busy times');
+    expect(JSON.stringify(bot()[0].reply_markup)).toContain(`b:s:${D}:540:${OP}`);
+
+    calls = [];
+    await hook(press(`b:s:${D}:540:${OP}`));
+    expect(bot()[0].text).toContain('Step 3 of 4');
+    expect(bot()[0].text).toContain('Couldn’t load Google Calendar busy times');
+    expect(JSON.stringify(bot()[0].reply_markup)).toContain(`b:e:${D}:540:600:${OP}`);
+
+    calls = [];
+    await hook(press(`b:e:${D}:540:600:${OP}`));
+    expect(bot()[0].text).toContain('Step 4 of 4');
+  });
+
+  it('TB45 Step 4 Repeat preset shifting Sat -> Mon checks Calendar busy times on the shifted Monday occurrence', async () => {
+    const sat = '2027-01-09';
+    const mon = '2027-01-11';
+    freeBusy = () =>
+      Response.json({
+        calendars: {
+          primary: {
+            busy: [
+              {
+                start: new Date(hostTimeToMs(mon, 9 * 60)).toISOString(),
+                end: new Date(hostTimeToMs(mon, 10 * 60)).toISOString(),
+              },
+            ],
+          },
+        },
+      });
+
+    calls = [];
+    await hook(press(`b:e:${sat}:540:600:${OP}`));
+    expect(bot()[0].text).not.toContain('Calendar already busy');
+
+    await hook(press(`b:rep:${OP}:${await revOf()}`));
+    calls = [];
+    await hook(press(`b:rs:wd4:${OP}:${await revOf()}`));
+    expect(bot()[0].text).toContain('Starts on Mon 11 Jan');
+    expect(bot()[0].text).toContain('📅 Calendar already busy on Mon 11 Jan: 09:00–10:00');
+  });
+
+  it('TB46 DEV_MODE /busy Step 2 reads active D1 busy_blocks via google.fake.ts with zero outbound fetch', async () => {
+    calls = [];
+    await hook(msg(`/busy ${D} 10:00-11:30 Deep work`, { id: 993 }), { env: DEV });
+    expect(calls).toHaveLength(0);
+
+    const devOp = 'devop51a';
+    const devMsg = 710;
+    await seedOp(devOp, devMsg, NOW);
+    await hook(press(`b:dt:${D}:${devOp}`, { msgId: devMsg }), { env: DEV });
+    expect(calls).toHaveLength(0);
+    const edits = (await outbox()).filter((o) => o.kind === 'telegram.editMessageText');
+    const lastEdit = JSON.parse(edits[edits.length - 1].payload) as {
+      text: string;
+      reply_markup: { inline_keyboard: Array<Array<{ text: string }>> };
+    };
+    expect(lastEdit.text).toContain('📅 Busy on Calendar: 10:00–11:30');
+    const labels = lastEdit.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(labels).not.toContain('10:00');
+    expect(labels).not.toContain('10:30');
+    expect(labels).not.toContain('11:00');
+    expect(labels).toContain('11:30');
+  });
+
+  it('TB47 concurrent Cancel and double-tap races during in-flight freeBusy never overwrite newer Step 2/3/4 views', async () => {
+    let releaseFb!: () => void;
+    const fbGate = new Promise<void>((r) => (releaseFb = r));
+    let fbEntered!: () => void;
+    const fbReady = new Promise<void>((r) => (fbEntered = r));
+    freeBusy = async () => {
+      fbEntered();
+      await fbGate;
+      return Response.json({ calendars: { primary: { busy: [] } } });
+    };
+
+    const step2P = hook(press(`b:dt:${D}:${OP}`, { id: 'cq-dt-race' }));
+    await fbReady;
+    await hook(press(`b:x:${OP}`, { id: 'cq-cancel-race' }));
+    releaseFb();
+    await step2P;
+
+    const edits1 = bot().filter((b) => b.method === 'editMessageText');
+    expect(edits1).toHaveLength(1);
+    expect(edits1[0].text).toBe('Busy-time picker cancelled.');
+    expect(bot().some((b) => b.method === 'answerCallbackQuery' && b.text === 'Picker closed')).toBe(true);
+
+    const op2 = 'oprace51b';
+    const msg2 = 711;
+    await seedOp(op2, msg2, NOW);
+    let releaseSlowStart!: () => void;
+    const slowStartGate = new Promise<void>((r) => (releaseSlowStart = r));
+    let slowStartEntered!: () => void;
+    const slowStartReady = new Promise<void>((r) => (slowStartEntered = r));
+    let fbCount = 0;
+    freeBusy = async () => {
+      fbCount += 1;
+      if (fbCount === 1) {
+        slowStartEntered();
+        await slowStartGate;
+      }
+      return Response.json({ calendars: { primary: { busy: [] } } });
+    };
+
+    calls = [];
+    const tap10P = hook(press(`b:s:${D}:600:${op2}`, { id: 'cq-s-10', msgId: msg2 }));
+    await slowStartReady;
+    await hook(press(`b:s:${D}:660:${op2}`, { id: 'cq-s-11', msgId: msg2 }));
+    releaseSlowStart();
+    await tap10P;
+
+    const edits2 = bot().filter((b) => b.method === 'editMessageText');
+    expect(edits2).toHaveLength(1);
+    expect(edits2[0].text).toContain('from 11:00');
+
+    const op3 = 'oprace51c';
+    const msg3 = 712;
+    await seedOp(op3, msg3, NOW);
+    let releaseRevFb!: () => void;
+    const revFbGate = new Promise<void>((r) => (releaseRevFb = r));
+    let revFbEntered!: () => void;
+    const revFbReady = new Promise<void>((r) => (revFbEntered = r));
+    freeBusy = async () => {
+      revFbEntered();
+      await revFbGate;
+      return Response.json({ calendars: { primary: { busy: [] } } });
+    };
+
+    calls = [];
+    const revP = hook(press(`b:e:${D}:660:720:${op3}`, { id: 'cq-rev-race', msgId: msg3 }));
+    await revFbReady;
+    await hook(press(`b:x:${op3}`, { id: 'cq-rev-cancel', msgId: msg3 }));
+    releaseRevFb();
+    await revP;
+
+    const edits3 = bot().filter((b) => b.method === 'editMessageText');
+    expect(edits3).toHaveLength(1);
+    expect(edits3[0].text).toBe('Busy-time picker cancelled.');
   });
 });

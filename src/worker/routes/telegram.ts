@@ -36,20 +36,24 @@ import {
   BUSY_DEFAULT_TITLE,
   BUSY_DRAFT_TTL_MS,
   cleanBusyTitle,
+  clipAndMergeDayBusy,
   expandBusyOccurrences,
   formatBusyMinutes,
   formatBusySummaryLine,
   isoWeekdayOf,
+  overlappingIntervals,
   parseBusyCommand,
   resolveDateToken,
   type BusyCustomWeeks,
   type BusyRecurrencePreset,
+  type DayCalendarBusy,
   type ExpandableBusyBlock,
 } from '../lib/busy-rules';
 import {
   activateBusyBlock,
   activeInviteLinkCount,
   activeRowsBetween,
+  advanceBusyPickerNav,
   bindBusyPickerOpMessage,
   bookingByPublicId,
   bookingByTgMessage,
@@ -257,6 +261,7 @@ const HOST_CANCEL_DB_RETRY = 'Database error after cancelling on Google Calendar
 const BUSY_OP_ENTRY_CB = 'b:d:0';
 const BUSY_PAGE_CB_RE = /^b:d:([0-4]):([A-Za-z0-9_-]{6,16})$/;
 const BUSY_DATE_CB_RE = /^b:dt:(\d{4}-\d{2}-\d{2}):([A-Za-z0-9_-]{6,16})$/;
+const BUSY_DATE_ALL_CB_RE = /^b:dta:(\d{4}-\d{2}-\d{2}):([A-Za-z0-9_-]{6,16})$/;
 const BUSY_ALL_CB_RE = /^b:all:(\d{4}-\d{2}-\d{2}):([A-Za-z0-9_-]{6,16})$/;
 const BUSY_START_CB_RE = /^b:s:(\d{4}-\d{2}-\d{2}):(\d{1,4}):([A-Za-z0-9_-]{6,16})$/;
 const BUSY_END_CB_RE = /^b:e:(\d{4}-\d{2}-\d{2}):(\d{1,4}):(\d{1,4}):([A-Za-z0-9_-]{6,16})$/;
@@ -2549,6 +2554,104 @@ async function removeBusyBlock(t: Turn, publicId: string, pressed: number, fromL
   return t.say(claimed.recurrence_rule ? 'Series removed' : 'Block removed');
 }
 
+const BUSY_PICKER_FREEBUSY_TIMEOUT_MS = 4_000;
+
+async function loadDayCalendarBusy(t: Turn, date: string): Promise<DayCalendarBusy> {
+  const bounds = hostDayBounds(date);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const fetchP = googleFor(t.env, t.request).getBusy(t.env, bounds.start, bounds.end);
+    // Attach no-op handler so if the timeout wins first, a late rejection never becomes an unhandledRejection.
+    fetchP.catch(() => {});
+    const timeoutP = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new GoogleError('freeBusy timed out')), BUSY_PICKER_FREEBUSY_TIMEOUT_MS);
+    });
+    const raw = await Promise.race([fetchP, timeoutP]);
+    return { intervals: clipAndMergeDayBusy(date, raw) };
+  } catch (error) {
+    console.error(`telegram busy: freeBusy failed (${errorName(error)})`);
+    return { intervals: [], unavailable: true };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function verifyBusyPickerNavCurrent(
+  t: Turn,
+  opId: string,
+  pressed: number,
+  navRev: number,
+  expectedStep: 'start' | 'duration',
+): Promise<boolean> {
+  const opAfter = await busyPickerOpById(t.env.DB, opId);
+  if (!opAfter || opAfter.status !== 'open') {
+    await t.say(opAfter?.status === 'saved' ? 'Already saved' : 'Picker closed');
+    return false;
+  }
+  if (opAfter.next_revision !== navRev) {
+    await t.say();
+    return false;
+  }
+  const terminalAfter = await terminalPickerToast(t.env.DB, pressed, Date.now());
+  if (terminalAfter) {
+    await t.say(terminalAfter);
+    return false;
+  }
+  const latestDraft = await busyDraftByMessage(t.env.DB, pressed);
+  if (latestDraft && latestDraft.step !== expectedStep) {
+    await t.say();
+    return false;
+  }
+  return true;
+}
+
+async function renderBusyReview(
+  t: Turn,
+  messageId: number,
+  draft: BusyDraftRow,
+  nowMs: number,
+  adjustedNote?: string,
+): Promise<void> {
+  const occDate = hostDate(draft.start_utc);
+  const [{ overlaps, failed }, calBusy] = await Promise.all([
+    checkOverlappingBookings(t.env.DB, draft, nowMs),
+    loadDayCalendarBusy(t, occDate),
+  ]);
+  const latest = await busyDraftByMessage(t.env.DB, messageId);
+  if (!latest || latest.op_id !== draft.op_id || latest.step !== 'review' || latest.revision !== draft.revision) {
+    return;
+  }
+  const calOverlaps = calBusy.unavailable ? [] : overlappingIntervals(draft.start_utc, draft.end_utc, calBusy.intervals);
+  await t.tg.editBusyReview(t.env, messageId, draft, overlaps, adjustedNote, failed, calOverlaps);
+}
+
+async function renderBusyStartStep(
+  t: Turn,
+  pressed: number,
+  date: string,
+  opId: string,
+  nowMs: number,
+  today: string,
+  horizonEnd: string,
+  showAll: boolean,
+) {
+  const opCheck = await verifyOpenPickerOp(t, opId, pressed, nowMs);
+  if (!opCheck.ok) return;
+  const terminal = await terminalPickerToast(t.env.DB, pressed, nowMs);
+  if (terminal) return t.say(terminal);
+  const navRev = await advanceBusyPickerNav(t.env.DB, opId, pressed, 'start', nowMs, nowMs + BUSY_DRAFT_TTL_MS);
+  if (navRev === null) {
+    return t.say((await terminalPickerToast(t.env.DB, pressed, Date.now())) ?? 'Picker closed');
+  }
+  if (!isRealDate(date) || date < today || date > horizonEnd) {
+    return t.say('That date is no longer valid.');
+  }
+  const calendarBusy = await loadDayCalendarBusy(t, date);
+  if (!(await verifyBusyPickerNavCurrent(t, opId, pressed, navRev, 'start'))) return;
+  await t.tg.editBusyStartPicker(t.env, pressed, date, nowMs, opId, calendarBusy, showAll);
+  return t.say();
+}
+
 async function openBusyReview(
   t: Turn,
   pressed: number,
@@ -2608,8 +2711,7 @@ async function openBusyReview(
     const again = await terminalPickerToast(t.env.DB, pressed, nowMs);
     return t.say(again ?? 'Picker closed');
   }
-  const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, draft, nowMs);
-  await t.tg.editBusyReview(t.env, pressed, draft, overlaps, undefined, failed);
+  await renderBusyReview(t, pressed, draft, nowMs);
   return t.say();
 }
 
@@ -2633,26 +2735,23 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     if (!opCheck.ok) return;
     const terminal = await terminalPickerToast(t.env.DB, pressed, nowMs);
     if (terminal) return t.say(terminal);
-    await moveBusyDraftToNavStep(t.env.DB, pressed, 'date', nowMs + BUSY_DRAFT_TTL_MS);
+    const navRev = await advanceBusyPickerNav(t.env.DB, opId, pressed, 'date', nowMs, nowMs + BUSY_DRAFT_TTL_MS);
+    if (navRev === null) return t.say((await terminalPickerToast(t.env.DB, pressed, Date.now())) ?? 'Picker closed');
     const activeCount = await tryCountActiveBusyBlocks(t.env.DB, nowMs);
     await t.tg.editBusyDatePicker(t.env, pressed, today, page, activeCount, opId);
     return t.say();
   }
 
-  // Step 2: Pick date -> Start time grid
+  // Step 2: Pick date -> Start time grid (free times by default, synced with Google Calendar freeBusy)
   const dateMatch = BUSY_DATE_CB_RE.exec(data);
   if (dateMatch) {
-    const [, date, opId] = dateMatch;
-    const opCheck = await verifyOpenPickerOp(t, opId, pressed, nowMs);
-    if (!opCheck.ok) return;
-    const terminal = await terminalPickerToast(t.env.DB, pressed, nowMs);
-    if (terminal) return t.say(terminal);
-    await moveBusyDraftToNavStep(t.env.DB, pressed, 'start', nowMs + BUSY_DRAFT_TTL_MS);
-    if (!isRealDate(date) || date < today || date > horizonEnd) {
-      return t.say('That date is no longer valid.');
-    }
-    await t.tg.editBusyStartPicker(t.env, pressed, date, nowMs, opId);
-    return t.say();
+    return renderBusyStartStep(t, pressed, dateMatch[1], dateMatch[2], nowMs, today, horizonEnd, false);
+  }
+
+  // Step 2 (expanded): Show all open-hour start times including already-busy Calendar slots
+  const dateAllMatch = BUSY_DATE_ALL_CB_RE.exec(data);
+  if (dateAllMatch) {
+    return renderBusyStartStep(t, pressed, dateAllMatch[1], dateAllMatch[2], nowMs, today, horizonEnd, true);
   }
 
   // Shortcut: Full open hours -> Step 4 Review
@@ -2661,7 +2760,7 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     return openBusyReview(t, pressed, allMatch[2], allMatch[1], OPEN_START_MIN, OPEN_END_MIN, nowMs);
   }
 
-  // Step 3: Pick start time -> Duration options
+  // Step 3: Pick start time -> Duration options (synced with Google Calendar freeBusy)
   const startMatch = BUSY_START_CB_RE.exec(data);
   if (startMatch) {
     const [, date, startMinRaw, opId] = startMatch;
@@ -2670,7 +2769,10 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     const terminal = await terminalPickerToast(t.env.DB, pressed, nowMs);
     if (terminal) return t.say(terminal);
     const startMin = Number(startMinRaw);
-    await moveBusyDraftToNavStep(t.env.DB, pressed, 'duration', nowMs + BUSY_DRAFT_TTL_MS);
+    const navRev = await advanceBusyPickerNav(t.env.DB, opId, pressed, 'duration', nowMs, nowMs + BUSY_DRAFT_TTL_MS);
+    if (navRev === null) {
+      return t.say((await terminalPickerToast(t.env.DB, pressed, Date.now())) ?? 'Picker closed');
+    }
     if (
       !isRealDate(date) ||
       date < today ||
@@ -2682,7 +2784,9 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     ) {
       return t.say('That start time is no longer valid.');
     }
-    await t.tg.editBusyDurationPicker(t.env, pressed, date, startMin, nowMs, opId);
+    const calendarBusy = await loadDayCalendarBusy(t, date);
+    if (!(await verifyBusyPickerNavCurrent(t, opId, pressed, navRev, 'duration'))) return;
+    await t.tg.editBusyDurationPicker(t.env, pressed, date, startMin, nowMs, opId, calendarBusy);
     return t.say();
   }
 
@@ -2720,8 +2824,7 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     if (!updated) {
       const latest = await busyDraftByMessage(t.env.DB, pressed);
       if (latest?.op_id === opId && latest.step === 'review' && latest.expires_at > nowMs) {
-        const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, latest, nowMs);
-        await t.tg.editBusyReview(t.env, pressed, latest, overlaps, undefined, failed);
+        await renderBusyReview(t, pressed, latest, nowMs);
         return t.say('View updated — try again.');
       }
       if (latest?.op_id === opId && latest.step === 'custom' && latest.expires_at > nowMs) {
@@ -2753,8 +2856,7 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
     if (draft.step === 'saving' || draft.step === 'cancelling') return t.say(BUSY);
     if (draft.step !== 'repeat' || draft.revision !== expectedRev) {
       if (draft.step === 'review') {
-        const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, draft, nowMs);
-        await t.tg.editBusyReview(t.env, pressed, draft, overlaps, undefined, failed);
+        await renderBusyReview(t, pressed, draft, nowMs);
       } else if (draft.step === 'repeat') {
         await t.tg.editBusyRepeatMenu(t.env, pressed, draft);
       }
@@ -2770,8 +2872,7 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
         expiresAt: nowMs + BUSY_DRAFT_TTL_MS,
       });
       if (!updated) return t.say((await terminalPickerToast(t.env.DB, pressed, nowMs)) ?? 'View updated — try again.');
-      const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, updated, nowMs);
-      await t.tg.editBusyReview(t.env, pressed, updated, overlaps, undefined, failed);
+      await renderBusyReview(t, pressed, updated, nowMs);
       return t.say();
     }
     const built = buildBusyRecurrence(preset as BusyRecurrencePreset, draft.host_date, draft.start_min, draft.end_min);
@@ -2795,9 +2896,8 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
       expiresAt: nowMs + BUSY_DRAFT_TTL_MS,
     });
     if (!updated) return t.say((await terminalPickerToast(t.env.DB, pressed, nowMs)) ?? 'View updated — try again.');
-    const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, updated, nowMs);
     const note = built.adjustedDate ? `Starts on ${formatHostDayLabel(built.hostDate)} (next matching weekday).` : undefined;
-    await t.tg.editBusyReview(t.env, pressed, updated, overlaps, note, failed);
+    await renderBusyReview(t, pressed, updated, nowMs, note);
     return t.say();
   }
 
@@ -2946,9 +3046,8 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
       expiresAt: nowMs + BUSY_DRAFT_TTL_MS,
     });
     if (!updated) return t.say((await terminalPickerToast(t.env.DB, pressed, nowMs)) ?? 'View updated — try again.');
-    const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, updated, nowMs);
     const note = built.adjustedDate ? `Starts on ${formatHostDayLabel(built.hostDate)} (next matching weekday).` : undefined;
-    await t.tg.editBusyReview(t.env, pressed, updated, overlaps, note, failed);
+    await renderBusyReview(t, pressed, updated, nowMs, note);
     return t.say();
   }
 
@@ -2970,8 +3069,7 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
         if (current.step === 'cancelled') return t.say('Picker closed');
         if (current.expires_at <= nowMs) return handleExpiredOrMissingPicker(t, pressed, nowMs, 'button');
         if (current.step === 'review' && current.revision !== expectedRev) {
-          const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, current, nowMs);
-          await t.tg.editBusyReview(t.env, pressed, current, overlaps, undefined, failed);
+          await renderBusyReview(t, pressed, current, nowMs);
           return t.say('Updated — review the current time and tap Save again.');
         }
         return t.say('Finish choosing options first.');
@@ -3005,17 +3103,21 @@ async function onBusyButton(t: Turn, data: string, pressed: number, callbackId: 
       return handleExpiredOrMissingPicker(t, pressed, nowMs, 'button');
     }
     if (draft.step === 'review' && draft.revision !== expectedRev) {
-      const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, draft, nowMs);
-      await t.tg.editBusyReview(t.env, pressed, draft, overlaps, undefined, failed);
+      await renderBusyReview(t, pressed, draft, nowMs);
       return t.say('View updated — try again.');
     }
-    await moveBusyDraftToNavStep(t.env.DB, pressed, 'duration', nowMs + BUSY_DRAFT_TTL_MS);
+    const navRev = await advanceBusyPickerNav(t.env.DB, opId, pressed, 'duration', nowMs, nowMs + BUSY_DRAFT_TTL_MS);
+    if (navRev === null) {
+      return t.say((await terminalPickerToast(t.env.DB, pressed, Date.now())) ?? 'Picker closed');
+    }
     if (
       draft.host_date >= today &&
       draft.host_date <= horizonEnd &&
       hostTimeToMs(draft.host_date, Math.min(24 * 60, draft.start_min + START_STEP_MIN)) > nowMs
     ) {
-      await t.tg.editBusyDurationPicker(t.env, pressed, draft.host_date, draft.start_min, nowMs, opId);
+      const calendarBusy = await loadDayCalendarBusy(t, draft.host_date);
+      if (!(await verifyBusyPickerNavCurrent(t, opId, pressed, navRev, 'duration'))) return;
+      await t.tg.editBusyDurationPicker(t.env, pressed, draft.host_date, draft.start_min, nowMs, opId, calendarBusy);
     } else {
       const activeCount = await tryCountActiveBusyBlocks(t.env.DB, nowMs);
       await t.tg.editBusyDatePicker(t.env, pressed, today, 0, activeCount, opId);
@@ -4017,8 +4119,7 @@ async function onReply(t: Turn, text: string, repliedTo: number, repliedToMarkup
     // or closed operation can never silently save a different time or recurrence than what the owner saw.
     const ref = extractBusyReviewRef(repliedToMarkup);
     if (!ref || ref.opId !== draft.op_id || ref.rev !== draft.revision) {
-      const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, draft, nowMs);
-      await t.tg.editBusyReview(t.env, repliedTo, draft, overlaps, undefined, failed);
+      await renderBusyReview(t, repliedTo, draft, nowMs);
       return t.say('Review card updated — check the current time above and reply again (or tap Save).');
     }
     const op = await busyPickerOpById(t.env.DB, draft.op_id);
@@ -4039,8 +4140,7 @@ async function onReply(t: Turn, text: string, repliedTo: number, repliedToMarkup
       if (current?.step === 'saved') return t.say('Already saved.');
       if (current?.step === 'repeat' || current?.step === 'custom') return t.say(BUSY_FINISH_REPEAT_HINT);
       if (current?.step === 'review' && current.op_id === draft.op_id && current.expires_at > nowMs && current.revision !== ref.rev) {
-        const { overlaps, failed } = await checkOverlappingBookings(t.env.DB, current, nowMs);
-        await t.tg.editBusyReview(t.env, repliedTo, current, overlaps, undefined, failed);
+        await renderBusyReview(t, repliedTo, current, nowMs);
         return t.say('Review card updated — check the current time above and reply again (or tap Save).');
       }
       return handleExpiredOrMissingPicker(t, repliedTo, nowMs, 'reply');

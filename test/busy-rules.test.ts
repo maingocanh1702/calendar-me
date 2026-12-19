@@ -9,11 +9,17 @@ import {
   BUSY_DEFAULT_TITLE,
   BUSY_TITLE_MAX,
   cleanBusyTitle,
+  clipAndMergeDayBusy,
   expandBusyOccurrences,
   formatBusyDuration,
   formatBusyMinutes,
   formatBusySummaryLine,
+  formatDayBusyRanges,
+  hasIntervalOverlap,
   isoWeekdayOf,
+  isRangeFullyCovered,
+  nextBusyStartMinAfter,
+  overlappingIntervals,
   parseBusyCommand,
   resolveDateToken,
   zoneTimeToMs,
@@ -589,10 +595,17 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
       status: 'creating' as const,
       public_id: `${maxPublicId.slice(0, 19)}p${i}`,
     }));
+    const busyOnDec31 = {
+      intervals: [
+        { start: hostTimeToMs('2027-12-31', 9 * 60), end: hostTimeToMs('2027-12-31', 10 * 60) },
+        { start: hostTimeToMs('2027-12-31', 15 * 60 + 45), end: hostTimeToMs('2027-12-31', 16 * 60 + 30) },
+      ],
+    };
     const generatedMessages = [
       busyDatePickerMessage('2027-12-01', 2, 12, maxOpId),
-      busyStartPickerMessage('2027-12-31', NOW, maxOpId),
-      busyDurationPickerMessage('2027-12-31', 14 * 60, NOW, maxOpId),
+      busyStartPickerMessage('2027-12-31', NOW, maxOpId, busyOnDec31, false),
+      busyStartPickerMessage('2027-12-31', NOW, maxOpId, busyOnDec31, true),
+      busyDurationPickerMessage('2027-12-31', 14 * 60, NOW, maxOpId, busyOnDec31),
       busyReviewMessage(sampleDraft, []),
       busyRepeatMenuMessage(sampleDraft),
       busyCustomDaysMessage(sampleDraft),
@@ -659,5 +672,116 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
     expect(labels20).toContain('4h (→ 24:00)');
     expect(labels20).not.toContain('4.5h (→ 24:30)');
     expect(labels20).not.toContain('5h (→ 25:00)');
+  });
+
+  it('BR29 clipAndMergeDayBusy, formatDayBusyRanges, and nextBusyStartMinAfter handle multi-day, adjacent, sub-minute, and overnight events', () => {
+    const day = '2027-01-12';
+    const raw = [
+      { start: hostTimeToMs('2027-01-11', 22 * 60), end: hostTimeToMs(day, 9 * 60 + 30) },
+      { start: hostTimeToMs(day, 9 * 60 + 30), end: hostTimeToMs(day, 10 * 60 + 30) },
+      { start: hostTimeToMs(day, 14 * 60 + 30), end: hostTimeToMs(day, 15 * 60 + 30) },
+      { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60) },
+      { start: hostTimeToMs(day, 22 * 60), end: hostTimeToMs('2027-01-13', 2 * 60) },
+      { start: hostTimeToMs(day, 12 * 60), end: hostTimeToMs(day, 12 * 60) },
+      { start: hostTimeToMs('2027-01-14', 9 * 60), end: hostTimeToMs('2027-01-14', 10 * 60) },
+    ];
+    const merged = clipAndMergeDayBusy(day, raw);
+    expect(merged).toEqual([
+      { start: hostTimeToMs(day, 0), end: hostTimeToMs(day, 10 * 60 + 30) },
+      { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60 + 30) },
+      { start: hostTimeToMs(day, 22 * 60), end: hostTimeToMs(day, 24 * 60) },
+    ]);
+    expect(formatDayBusyRanges(day, merged)).toBe('00:00–10:30, 14:00–15:30, 22:00–24:00');
+    expect(isRangeFullyCovered(hostTimeToMs(day, 9 * 60), hostTimeToMs(day, 9 * 60 + 30), merged)).toBe(true);
+    expect(isRangeFullyCovered(hostTimeToMs(day, 10 * 60 + 30), hostTimeToMs(day, 11 * 60), merged)).toBe(false);
+    expect(hasIntervalOverlap(hostTimeToMs(day, 13 * 60), hostTimeToMs(day, 14 * 60 + 30), merged)).toBe(true);
+    expect(overlappingIntervals(hostTimeToMs(day, 13 * 60), hostTimeToMs(day, 14 * 60 + 30), merged)).toEqual([
+      { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60 + 30) },
+    ]);
+    expect(nextBusyStartMinAfter(day, 10 * 60 + 30, merged)).toBe(14 * 60);
+    expect(nextBusyStartMinAfter(day, 9 * 60, merged)).toBeNull();
+
+    const allDay = clipAndMergeDayBusy(day, [{ start: hostTimeToMs('2027-01-11', 0), end: hostTimeToMs('2027-01-13', 0) }]);
+    expect(formatDayBusyRanges(day, allDay)).toBe('All day (00:00–24:00)');
+
+    const subMin = clipAndMergeDayBusy(day, [
+      { start: hostTimeToMs(day, 10 * 60) + 15_000, end: hostTimeToMs(day, 10 * 60) + 45_000 },
+    ]);
+    expect(formatDayBusyRanges(day, subMin)).toBe('10:00–10:01');
+  });
+
+  it('BR30 busyStartPickerMessage hides covered busy slots by default, supports showAll toggle, all-day busy, and fail-open', () => {
+    const day = '2027-01-12';
+    const op = 'opcal01';
+    const cal = {
+      intervals: [
+        { start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 10 * 60 + 30) },
+        { start: hostTimeToMs(day, 14 * 60), end: hostTimeToMs(day, 15 * 60) },
+      ],
+    };
+
+    const freeView = busyStartPickerMessage(day, NOW, op, cal, false);
+    const freeLabels = freeView.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(freeView.text).toContain('📅 Busy on Calendar: 09:00–10:30, 14:00–15:00');
+    expect(freeView.text).toContain('Showing free times only.');
+    expect(freeLabels).not.toContain('09:00');
+    expect(freeLabels).not.toContain('09:30');
+    expect(freeLabels).not.toContain('10:00');
+    expect(freeLabels).toContain('10:30');
+    expect(freeLabels).not.toContain('14:00');
+    expect(freeLabels).not.toContain('14:30');
+    expect(freeLabels).toContain('15:00');
+    expect(freeLabels).toContain('Full day (09:00–17:00)');
+    expect(freeView.reply_markup.inline_keyboard.flat()).toContainEqual({
+      text: 'Show all times (incl. busy)',
+      callback_data: `b:dta:${day}:${op}`,
+    });
+
+    const allView = busyStartPickerMessage(day, NOW, op, cal, true);
+    const allLabels = allView.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(allView.text).toContain('Showing all times (· = already busy on Calendar).');
+    expect(allLabels).toContain('·09:00');
+    expect(allLabels).toContain('·10:00');
+    expect(allLabels).toContain('10:30');
+    expect(allLabels).toContain('·14:00');
+    expect(allView.reply_markup.inline_keyboard.flat()).toContainEqual({
+      text: 'Free times only',
+      callback_data: `b:dt:${day}:${op}`,
+    });
+
+    const fullDayBusy = busyStartPickerMessage(day, NOW, op, {
+      intervals: [{ start: hostTimeToMs(day, 9 * 60), end: hostTimeToMs(day, 17 * 60) }],
+    });
+    const fullBusyLabels = fullDayBusy.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(fullDayBusy.text).toContain('All remaining open hours are already busy');
+    expect(fullBusyLabels).not.toContain('Full day (09:00–17:00)');
+    expect(fullBusyLabels).toContain('Show all times (incl. busy)');
+
+    const unavailable = busyStartPickerMessage(day, NOW, op, { intervals: [], unavailable: true });
+    expect(unavailable.text).toContain('Couldn’t load Google Calendar busy times');
+    expect(unavailable.reply_markup.inline_keyboard.flat().map((b) => b.text)).toContain('09:00');
+  });
+
+  it('BR31 busyDurationPickerMessage marks overlapping durations with ⚠️ and adds Until HH:MM (next busy) shortcut when not already in grid', () => {
+    const day = '2027-01-12';
+    const op = 'opdur02';
+    const cal = {
+      intervals: [
+        { start: hostTimeToMs(day, 11 * 60 + 45), end: hostTimeToMs(day, 12 * 60 + 30) },
+        { start: hostTimeToMs(day, 15 * 60), end: hostTimeToMs(day, 16 * 60) },
+      ],
+    };
+    const msg = busyDurationPickerMessage(day, 10 * 60, NOW, op, cal);
+    const flat = msg.reply_markup.inline_keyboard.flat();
+    const labels = flat.map((b) => b.text);
+    expect(msg.text).toContain('📅 Busy on Calendar: 11:45–12:30, 15:00–16:00');
+    expect(msg.text).toContain('⚠️ = overlaps existing Calendar busy time');
+    expect(labels).toContain('30m (→ 10:30)');
+    expect(labels).toContain('1.5h (→ 11:30)');
+    expect(labels).toContain('2h (→ 12:00) ⚠️');
+    expect(labels).toContain('Until 17:00 ⚠️');
+    expect(msg.reply_markup.inline_keyboard).toContainEqual([
+      { text: 'Until 11:45 (next busy)', callback_data: `b:e:${day}:600:705:${op}` },
+    ]);
   });
 });

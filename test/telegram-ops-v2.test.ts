@@ -20,6 +20,8 @@ import {
   setQuietHoursEnabled,
 } from '../src/worker/lib/settings';
 import {
+  busyDurationPickerMessage,
+  busyStartPickerMessage,
   healthMessage,
   hoursDatePickerMessage,
   hoursPresetPickerMessage,
@@ -976,6 +978,28 @@ describe('Package C: Interactive /hours /slots /troubleshoot Pickers, Repeat-Gue
       ['ts-dates', troubleshootDatePickerMessage(day(0)).reply_markup.inline_keyboard],
       ['ts-result', troubleshootResultKeyboard(day(2), 30).inline_keyboard],
       ['detail', upcomingDetailMessage(sampleBooking, 0, NOW).reply_markup.inline_keyboard],
+      [
+        'busy-start-free',
+        busyStartPickerMessage(day(2), NOW, 'opmob01', {
+          intervals: [{ start: hostTimeToMs(day(2), 9 * 60), end: hostTimeToMs(day(2), 11 * 60) }],
+        }).reply_markup.inline_keyboard,
+      ],
+      [
+        'busy-start-all',
+        busyStartPickerMessage(
+          day(2),
+          NOW,
+          'opmob01',
+          { intervals: [{ start: hostTimeToMs(day(2), 9 * 60), end: hostTimeToMs(day(2), 11 * 60) }] },
+          true,
+        ).reply_markup.inline_keyboard,
+      ],
+      [
+        'busy-duration-cal',
+        busyDurationPickerMessage(day(2), 10 * 60, NOW, 'opmob01', {
+          intervals: [{ start: hostTimeToMs(day(2), 11 * 60 + 45), end: hostTimeToMs(day(2), 13 * 60) }],
+        }).reply_markup.inline_keyboard,
+      ],
     ];
     for (const [name, kb] of keyboards) {
       for (const row of kb) {
