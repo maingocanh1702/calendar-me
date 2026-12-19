@@ -793,8 +793,12 @@ const BUSY_DURATION_OPTIONS: ReadonlyArray<{ mins: number; label: string }> = [
   { mins: 60, label: '1h' },
   { mins: 90, label: '1.5h' },
   { mins: 120, label: '2h' },
+  { mins: 150, label: '2.5h' },
   { mins: 180, label: '3h' },
+  { mins: 210, label: '3.5h' },
   { mins: 240, label: '4h' },
+  { mins: 270, label: '4.5h' },
+  { mins: 300, label: '5h' },
 ];
 const BUSY_DAYS_PER_PAGE = 7;
 const BUSY_MAX_DAY_OFFSET = 30;

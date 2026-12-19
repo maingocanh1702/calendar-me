@@ -615,4 +615,49 @@ describe('expandBusyOccurrences (BR22–BR28)', () => {
     }
     expect(checked).toBeGreaterThanOrEqual(40);
   });
+
+  it('BR28 busyDurationPickerMessage offers 30-min steps up to 5h, deduplicates Until 17:00, and clips at 24:00', () => {
+    const op = 'opdur01';
+    const from9 = busyDurationPickerMessage('2027-01-12', 9 * 60, NOW, op);
+    expect(from9.reply_markup.inline_keyboard).toEqual([
+      [
+        { text: '30m (→ 09:30)', callback_data: `b:e:2027-01-12:540:570:${op}` },
+        { text: '1h (→ 10:00)', callback_data: `b:e:2027-01-12:540:600:${op}` },
+      ],
+      [
+        { text: '1.5h (→ 10:30)', callback_data: `b:e:2027-01-12:540:630:${op}` },
+        { text: '2h (→ 11:00)', callback_data: `b:e:2027-01-12:540:660:${op}` },
+      ],
+      [
+        { text: '2.5h (→ 11:30)', callback_data: `b:e:2027-01-12:540:690:${op}` },
+        { text: '3h (→ 12:00)', callback_data: `b:e:2027-01-12:540:720:${op}` },
+      ],
+      [
+        { text: '3.5h (→ 12:30)', callback_data: `b:e:2027-01-12:540:750:${op}` },
+        { text: '4h (→ 13:00)', callback_data: `b:e:2027-01-12:540:780:${op}` },
+      ],
+      [
+        { text: '4.5h (→ 13:30)', callback_data: `b:e:2027-01-12:540:810:${op}` },
+        { text: '5h (→ 14:00)', callback_data: `b:e:2027-01-12:540:840:${op}` },
+      ],
+      [{ text: 'Until 17:00', callback_data: `b:e:2027-01-12:540:1020:${op}` }],
+      [
+        { text: '← Start time', callback_data: `b:dt:2027-01-12:${op}` },
+        { text: 'Cancel', callback_data: `b:x:${op}` },
+      ],
+    ]);
+
+    // Starting at 12:00: 5h already lands on 17:00 so "Until 17:00" is not duplicated.
+    const from12 = busyDurationPickerMessage('2027-01-12', 12 * 60, NOW, op);
+    const labels12 = from12.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(labels12).toContain('5h (→ 17:00)');
+    expect(labels12).not.toContain('Until 17:00');
+
+    // Starting at 20:00: options past 24:00 (4.5h, 5h) are omitted.
+    const from20 = busyDurationPickerMessage('2027-01-12', 20 * 60, NOW, op);
+    const labels20 = from20.reply_markup.inline_keyboard.flat().map((b) => b.text);
+    expect(labels20).toContain('4h (→ 24:00)');
+    expect(labels20).not.toContain('4.5h (→ 24:30)');
+    expect(labels20).not.toContain('5h (→ 25:00)');
+  });
 });
