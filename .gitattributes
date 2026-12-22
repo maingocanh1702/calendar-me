@@ -1,0 +1,33 @@
+# Linear Reviews & GitHub diff grouping
+# Docs: https://linear.app/docs/reviews#organize-files-with-gitattributes
+
+# Implementation code (default, kept explicit for clarity)
+src/** review-implementation
+migrations/** review-implementation
+
+# Automated tests
+tests/** review-test
+**/*.test.ts review-test
+**/*.spec.ts review-test
+
+# Documentation
+docs/** review-documentation
+*.md review-documentation
+
+# Agent guidance & skills
+AGENTS.md review-agent-guidance
+CLAUDE.md review-agent-guidance
+.agents/** review-agent-guidance
+.claude/** review-agent-guidance
+
+# Assets & static media
+public/** review-assets
+**/*.svg review-assets
+**/*.png review-assets
+**/*.webp review-assets
+
+# Generated & lockfiles
+package-lock.json linguist-generated=true
+*.lock linguist-generated=true
+dist/** linguist-generated=true
+.astro/** linguist-generated=true

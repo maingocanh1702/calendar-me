@@ -1,0 +1,43 @@
+name: Linear Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linear-release-prod
+  cancel-in-progress: false
+
+jobs:
+  linear-release:
+    name: Record Production Release in Linear
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Linear pipeline access key
+        id: secrets
+        shell: bash
+        env:
+          LINEAR_KEY: ${{ secrets.LINEAR_ACCESS_KEY }}
+        run: |
+          if [ -z "${LINEAR_KEY}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Linear release sync: add LINEAR_ACCESS_KEY from Linear Settings -> Releases -> Calendar Me — Production."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.configured == 'true'
+        with:
+          fetch-depth: 0
+
+      - name: Sync release to Linear
+        if: steps.secrets.outputs.configured == 'true'
+        uses: linear/linear-release-action@v0
+        with:
+          access_key: ${{ secrets.LINEAR_ACCESS_KEY }}
